@@ -47,11 +47,19 @@ fn main() -> eframe::Result<()> {
     let runtime = HookRuntimeState::new(config.clone());
     start_hook_engine(Arc::clone(&runtime));
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Bindr — Rust Keyboard Remapper & Language Swap")
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([860.0, 620.0]);
+
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/app_icon/bindr_icon_64x64.png"))
+    {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Bindr — Rust Keyboard Remapper & Language Swap")
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([860.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 

@@ -4,8 +4,3 @@ binder_config.json
 CLAUDE.md
 AGENTS.md
 .claude/
-assets/
-*.png
-*.jpg
-*.jpeg
-*.ico
