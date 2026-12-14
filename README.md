@@ -4,19 +4,20 @@
 
 ### Remap any key, unlock 60% layers, control background media, and type across languages — built natively in Rust.
 
+[![Release](https://img.shields.io/badge/RELEASE-v1.0.0-3b82f6?style=flat-square&labelColor=18181b)](https://github.com/thestradboy/Bindr/releases/latest)
 ![Status](https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-f59e0b?style=flat-square&labelColor=18181b)
 ![Engine](https://img.shields.io/badge/ENGINE-RUST%20%2B%20WIN32-7c3aed?style=flat-square&labelColor=18181b)
 ![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS%2010%20%2F%2011-0ea5e9?style=flat-square&labelColor=18181b)
 ![UI](https://img.shields.io/badge/UI-EGUI%20NATIVE-10b981?style=flat-square&labelColor=18181b)
 
-[Why Bindr](#why-bindr) • [Features](#features) • [60% Virtual Fn](#60-virtual-fn-layer) • [Language Swap](#zero-install-language-swap) • [Building](#building-from-source) • [Roadmap](#roadmap) • [FAQ](#faq)
+[Download](#download--install) • [Why Bindr](#why-bindr) • [Features](#features) • [60% Virtual Fn](#60-virtual-fn-layer) • [Language Swap](#zero-install-language-swap) • [Building](#building-from-source) • [Roadmap](#roadmap) • [FAQ](#faq)
 
 </div>
 
 ---
 
 > [!IMPORTANT]
-> Bindr is currently in active development. Pre-built installers and tagged releases are not published yet—build from source with Cargo if you want to test or contribute today.
+> **v1.0.0 is now available in [Releases](https://github.com/thestradboy/Bindr/releases/latest)!** This is the first public release—visual polish, UI upgrades, and new user-requested features are actively in the works.
 
 ---
 
@@ -27,6 +28,24 @@ Most modern keyboard utilities either ship a heavy browser runtime that burns hu
 **Bindr** takes the opposite approach. Powered by a pure-Rust Win32 low-level keyboard hook (`WH_KEYBOARD_LL`) and a lightweight native `egui` interface, it runs cleanly on both older, lower-spec laptops and modern gaming desktops—using minimal memory and staying responsive under load.
 
 Instead of relying on keyboard hardware firmware that Windows cannot see (like the physical `Fn` key) or forcing you to install and manage extra OS keyboard packs, Bindr handles layers, media controls, and direct Unicode language output cleanly in software.
+
+---
+
+## Download & Install
+
+Grab the latest build directly from the [GitHub Releases](https://github.com/thestradboy/Bindr/releases/latest) page:
+
+| Package | Format | Notes |
+| :--- | :--- | :--- |
+| **[Bindr-v1.0.0-windows-x64.zip](https://github.com/thestradboy/Bindr/releases/download/v1.0.0/Bindr-v1.0.0-windows-x64.zip)** | Portable `.zip` | Extract anywhere and run `Bindr.exe` (includes `README.md` & `bindr.ico`) |
+| **[Bindr.exe](https://github.com/thestradboy/Bindr/releases/download/v1.0.0/Bindr.exe)** | Standalone `.exe` | Single portable Windows x64 executable — no installer required |
+
+1. Download **Bindr-v1.0.0-windows-x64.zip** (or standalone **Bindr.exe**).
+2. Extract the zip to a folder of your choice and launch **`Bindr.exe`**.
+3. Pick **Minimalistic Mode** (older/low-spec PCs) or **Rich Native Mode** on first launch, choose your keyboard size and layout, and start binding.
+
+> [!NOTE]
+> Verify your download anytime using `SHA256SUMS.txt` attached to each release.
 
 ---
 
@@ -107,9 +126,10 @@ cargo build --release
 - [x] CapsLock Tap-Hold Virtual Fn Layer & global media shortcuts
 - [x] Hotkey-gated direct Unicode Language Swap + custom per-key overrides
 - [x] Gaming Safe auto-detection, on-demand elevation & panic kill-switch
+- [x] Packaged GitHub Releases (v1.0.0 portable zip & standalone executable)
 - [ ] System tray minimize-to-background mode & start-on-login toggle
 - [ ] Per-app profile switching beyond Gaming Safe mode
-- [ ] Packaged GitHub Releases & installer
+- [ ] Visual UI refinements & installer package
 
 ---
 
