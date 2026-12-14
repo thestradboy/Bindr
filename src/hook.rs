@@ -125,6 +125,8 @@ pub struct HookRuntimeState {
     pub held_physical_keys: Mutex<HashSet<u16>>,
     pub foreground_exe: RwLock<String>,
     pub auto_game_detected: AtomicBool,
+    pub fn_test_mode: AtomicBool,
+    pub detected_fn_vk: AtomicU16,
     ui_ctx: Mutex<Option<egui::Context>>,
     internal: Mutex<HookInternalState>,
 }
@@ -153,6 +155,8 @@ impl HookRuntimeState {
             held_physical_keys: Mutex::new(HashSet::new()),
             foreground_exe: RwLock::new(String::new()),
             auto_game_detected: AtomicBool::new(false),
+            fn_test_mode: AtomicBool::new(false),
+            detected_fn_vk: AtomicU16::new(0),
             ui_ctx: Mutex::new(None),
             internal: Mutex::new(HookInternalState::default()),
         })
@@ -389,6 +393,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
         return 1;
     }
 
+    // 1b. Physical Fn Key Compatibility Test mode
+    if is_down && state.fn_test_mode.load(Ordering::Relaxed) {
+        state.detected_fn_vk.store(vk, Ordering::Relaxed);
+        state.fn_test_mode.store(false, Ordering::Relaxed);
+        state.request_ui_repaint();
+        return 1;
+    }
+
     // 2. Physical Key Detect mode (for visual keyboard key selection)
     if is_down && state.detect_next_key_mode.load(Ordering::Relaxed) {
         state.detected_vk.store(vk, Ordering::Relaxed);
@@ -439,9 +451,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
     }
 
-    // 6. 60% CapsLock Virtual Fn Layer (Tap-Hold)
+    // 6. 60% CapsLock Virtual Fn Layer (Tap-Hold) on the configured trigger key
+    let fn_trigger_vk = if cfg.capslock_fn.trigger_vk != 0 {
+        cfg.capslock_fn.trigger_vk
+    } else {
+        VK_CAPITAL
+    };
     if cfg.capslock_fn.enabled {
-        if vk == VK_CAPITAL {
+        if vk == fn_trigger_vk {
             if is_down {
                 if let Ok(mut internal) = state.internal.lock() {
                     if internal.capslock_down_at.is_none() {

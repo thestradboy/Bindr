@@ -1,7 +1,8 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// UI performance and visual styling mode.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,16 +277,28 @@ pub struct ShortcutBinding {
 
 /// Configuration for the 60% CapsLock Virtual Fn Layer (Tap-Hold).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CapsLockFnConfig {
     pub enabled: bool,
+    /// Whether the physical keyboard has its own Fn key.
+    pub has_hardware_fn: bool,
+    /// Virtual-Key code that activates the Fn layer while held.
+    #[serde(default = "default_trigger_vk")]
+    pub trigger_vk: u16,
     pub tap_action: RemapAction,
     pub layer_binds: BTreeMap<u16, RemapAction>,
+}
+
+fn default_trigger_vk() -> u16 {
+    0x14 // VK_CAPITAL
 }
 
 impl Default for CapsLockFnConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            has_hardware_fn: false,
+            trigger_vk: default_trigger_vk(),
             tap_action: RemapAction::Key(0x14), // Normal CapsLock on quick tap
             layer_binds: default_fn_layer_binds(),
         }
@@ -379,6 +392,8 @@ impl GameModeBehavior {
 #[serde(default)]
 pub struct BindrConfig {
     pub has_completed_setup: bool,
+    /// Whether the user has been asked if their keyboard has a hardware Fn key.
+    pub has_checked_fn: bool,
     pub ui_mode: UiMode,
     pub keyboard_size: KeyboardSize,
     pub keyboard_layout: KeyboardLayoutKind,
@@ -415,6 +430,7 @@ impl Default for BindrConfig {
 
         Self {
             has_completed_setup: false,
+            has_checked_fn: false,
             ui_mode: UiMode::Minimalistic,
             keyboard_size: KeyboardSize::Size60,
             keyboard_layout: KeyboardLayoutKind::QwertyAnsi,
@@ -465,43 +481,168 @@ pub fn default_media_shortcuts() -> Vec<ShortcutBinding> {
     ]
 }
 
-impl BindrConfig {
-    pub fn config_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                return dir.join("bindr_config.json");
-            }
+/// Directory containing the running executable, or the working directory if unknown.
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn read_json_config(path: &Path) -> Option<BindrConfig> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Serialized name of a unit enum variant.
+fn variant_name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn parse_variant<T: DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_string())).ok()
+}
+
+/// Accepts a `0x` prefixed hexadecimal or a plain decimal Virtual-Key code.
+fn parse_vk(text: &str) -> Option<u16> {
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u16::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// Stores `parsed` into `slot` when present and reports whether it did.
+fn assign<T>(slot: &mut T, parsed: Option<T>) -> bool {
+    match parsed {
+        Some(value) => {
+            *slot = value;
+            true
         }
-        PathBuf::from("bindr_config.json")
+        None => false,
+    }
+}
+
+impl BindrConfig {
+    /// Per-user settings directory, independent of where the executable lives.
+    pub fn appdata_dir() -> PathBuf {
+        let dir = std::env::var_os("APPDATA")
+            .map(|base| PathBuf::from(base).join("Bindr"))
+            .unwrap_or_else(exe_dir);
+        // A failure here surfaces as a write error in `save`.
+        let _ = fs::create_dir_all(&dir);
+        dir
     }
 
-    pub fn load_or_default() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
-                return cfg;
-            }
+    pub fn config_path() -> PathBuf {
+        Self::appdata_dir().join("bindr_config.json")
+    }
+
+    pub fn options_txt_path() -> PathBuf {
+        Self::appdata_dir().join("options.txt")
+    }
+
+    /// Renders the settings as editable `key:value` lines. Remaps, shortcuts,
+    /// overrides, and watched games travel in the `config_payload` line.
+    pub fn to_options_txt(&self) -> String {
+        let fn_layer = &self.capslock_fn;
+        let mut lines = vec![
+            format!("version:{}", env!("CARGO_PKG_VERSION")),
+            format!("has_completed_setup:{}", self.has_completed_setup),
+            format!("has_checked_fn:{}", self.has_checked_fn),
+            format!("ui_mode:{}", variant_name(&self.ui_mode)),
+            format!("keyboard_size:{}", variant_name(&self.keyboard_size)),
+            format!("keyboard_layout:{}", variant_name(&self.keyboard_layout)),
+            format!("has_hardware_fn:{}", fn_layer.has_hardware_fn),
+            format!("fn_trigger_vk:0x{:02X}", fn_layer.trigger_vk),
+            format!("fn_layer_enabled:{}", fn_layer.enabled),
+            format!("active_language_id:{}", self.active_language_id),
+            format!("game_mode:{}", variant_name(&self.game_mode)),
+            format!("auto_detect_games:{}", self.auto_detect_games),
+        ];
+        if let Ok(json) = serde_json::to_string(self) {
+            lines.push(format!("config_payload:{json}"));
         }
-        // Fallback to working directory if running from cargo run / workspace
-        let fallback = PathBuf::from("bindr_config.json");
-        if fallback != path {
-            if let Ok(raw) = fs::read_to_string(&fallback) {
-                if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
-                    return cfg;
-                }
-            }
+        lines.push(String::new());
+        lines.join("\n")
+    }
+
+    /// Parses `options.txt` contents. Explicit `key:value` lines take priority
+    /// over the payload, falling back to `base` if `config_payload` is absent or corrupt.
+    pub fn from_options_txt(raw: &str, base: Option<Self>) -> Option<Self> {
+        let entries: Vec<(&str, &str)> = raw
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+
+        let payload = entries
+            .iter()
+            .find(|(key, _)| *key == "config_payload")
+            .and_then(|(_, json)| serde_json::from_str::<Self>(json).ok());
+
+        let mut recognized = payload.is_some();
+        let mut cfg = payload.or(base).unwrap_or_default();
+        for (key, value) in entries {
+            recognized |= cfg.apply_option(key, value);
+        }
+        recognized.then_some(cfg)
+    }
+
+    /// Applies one `options.txt` override; unknown keys and bad values are ignored.
+    fn apply_option(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "has_completed_setup" => assign(&mut self.has_completed_setup, value.parse().ok()),
+            "has_checked_fn" => assign(&mut self.has_checked_fn, value.parse().ok()),
+            "ui_mode" => assign(&mut self.ui_mode, parse_variant(value)),
+            "keyboard_size" => assign(&mut self.keyboard_size, parse_variant(value)),
+            "keyboard_layout" => assign(&mut self.keyboard_layout, parse_variant(value)),
+            "has_hardware_fn" => assign(&mut self.capslock_fn.has_hardware_fn, value.parse().ok()),
+            "fn_trigger_vk" => assign(&mut self.capslock_fn.trigger_vk, parse_vk(value)),
+            "fn_layer_enabled" => assign(&mut self.capslock_fn.enabled, value.parse().ok()),
+            "active_language_id" => assign(
+                &mut self.active_language_id,
+                (!value.is_empty()).then(|| value.to_string()),
+            ),
+            "game_mode" => assign(&mut self.game_mode, parse_variant(value)),
+            "auto_detect_games" => assign(&mut self.auto_detect_games, value.parse().ok()),
+            _ => false,
+        }
+    }
+
+    /// Loads `options.txt`, then the AppData JSON, then migrates a legacy
+    /// `bindr_config.json` found next to the executable or in the working directory.
+    pub fn load_or_default() -> Self {
+        let json_fallback = read_json_config(&Self::config_path());
+        let options = fs::read_to_string(Self::options_txt_path())
+            .ok()
+            .and_then(|raw| Self::from_options_txt(&raw, json_fallback.clone()));
+        if let Some(cfg) = options {
+            return cfg;
+        }
+        if let Some(cfg) = json_fallback {
+            return cfg;
+        }
+        let legacy = [
+            exe_dir().join("bindr_config.json"),
+            PathBuf::from("bindr_config.json"),
+        ];
+        if let Some(cfg) = legacy.iter().find_map(|path| read_json_config(path)) {
+            let _ = cfg.save();
+            return cfg;
         }
         Self::default()
     }
 
+    /// Writes both settings files, attempting each even if the other fails.
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::config_path();
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        if let Err(primary_err) = fs::write(&path, &json) {
-            fs::write("bindr_config.json", &json)
-                .map_err(|fallback_err| format!("{primary_err}; fallback: {fallback_err}"))?;
-        }
-        Ok(())
+        let json_written = fs::write(Self::config_path(), json);
+        let options_written = fs::write(Self::options_txt_path(), self.to_options_txt());
+        json_written.and(options_written).map_err(|e| e.to_string())
     }
 }
 
@@ -580,6 +721,7 @@ pub fn format_vk_short(vk: u16) -> String {
         0xDD => "]".to_string(),
         0xDE => "'".to_string(),
         0xE2 => "ISO\\".to_string(),
+        0xFF => "Fn".to_string(),
         _ => format!("VK_{vk:02X}"),
     }
 }
@@ -603,6 +745,41 @@ mod tests {
         let json = serde_json::to_string_pretty(&cfg).expect("serialize config");
         let parsed: BindrConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn options_txt_round_trip_and_override() {
+        let mut cfg = BindrConfig {
+            has_completed_setup: true,
+            keyboard_size: KeyboardSize::Size75,
+            ..Default::default()
+        };
+        cfg.base_remaps.insert(0x14, RemapAction::Key(0x1B));
+        cfg.custom_language_overrides
+            .entry("bn".to_string())
+            .or_default()
+            .insert(0x41, "a:b".to_string());
+
+        let text = cfg.to_options_txt();
+        assert_eq!(BindrConfig::from_options_txt(&text, None), Some(cfg.clone()));
+
+        let edited = text
+            .replace("\nui_mode:Minimalistic\n", "\nui_mode:RichNative\n")
+            .replace("\nhas_hardware_fn:false\n", "\nhas_hardware_fn:true\n")
+            .replace("\nfn_trigger_vk:0x14\n", "\nfn_trigger_vk:0xFF\n");
+        cfg.ui_mode = UiMode::RichNative;
+        cfg.capslock_fn.has_hardware_fn = true;
+        cfg.capslock_fn.trigger_vk = 0xFF;
+        assert_eq!(BindrConfig::from_options_txt(&edited, None), Some(cfg.clone()));
+
+        // Missing or corrupt payload falls back to the supplied JSON base instead of wiping remaps.
+        let stripped = "ui_mode:Minimalistic\nconfig_payload:not_valid_json\n";
+        let recovered = BindrConfig::from_options_txt(stripped, Some(cfg.clone()))
+            .expect("recover with base");
+        assert_eq!(recovered.ui_mode, UiMode::Minimalistic);
+        assert_eq!(recovered.base_remaps, cfg.base_remaps);
+
+        assert_eq!(BindrConfig::from_options_txt("", None), None);
     }
 
     #[test]

@@ -113,6 +113,7 @@ pub const VK_OEM_5: u16 = 0xDC; // \|
 pub const VK_OEM_6: u16 = 0xDD; // ]}
 pub const VK_OEM_7: u16 = 0xDE; // '"
 pub const VK_OEM_102: u16 = 0xE2; // ISO extra key next to Left Shift
+pub const VK_HARDWARE_FN: u16 = 0xFF; // Keyboard Fn key, where the firmware reports it
 
 /// Visual and positional definition of a single keycap on the on-screen keyboard.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +156,7 @@ pub fn selectable_vks() -> Vec<(u16, &'static str)> {
         (VK_LWIN, "Left Win"),
         (VK_RWIN, "Right Win"),
         (VK_APPS, "Menu / App"),
+        (VK_HARDWARE_FN, "Hardware Fn"),
         (VK_SNAPSHOT, "Print Screen"),
         (VK_SCROLL, "Scroll Lock"),
         (VK_PAUSE, "Pause / Break"),
@@ -292,6 +294,7 @@ fn qwerty_ansi_legends(vk: u16) -> (String, Option<String>) {
         VK_RMENU => ("Alt".into(), None),
         VK_SPACE => ("Space".into(), None),
         VK_APPS => ("Menu".into(), None),
+        VK_HARDWARE_FN => ("Fn".into(), None),
         VK_ESCAPE => ("Esc".into(), None),
         VK_F1..=VK_F12 => (format!("F{}", vk - VK_F1 + 1), None),
         VK_SNAPSHOT => ("PrtSc".into(), None),
@@ -470,9 +473,21 @@ fn push_key(
 
 /// Builds the full keycap geometry and `(board_width_units, board_height_units)`
 /// for any combination of keyboard size and layout.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_keyboard_layout(
     size: KeyboardSize,
     layout: KeyboardLayoutKind,
+) -> (Vec<KeyCapDef>, f32, f32) {
+    build_keyboard_layout_with_fn(size, layout, false, VK_HARDWARE_FN)
+}
+
+/// Same as [`build_keyboard_layout`], optionally placing a hardware Fn key on the
+/// bottom row. `fn_vk` is the code that key reports.
+pub fn build_keyboard_layout_with_fn(
+    size: KeyboardSize,
+    layout: KeyboardLayoutKind,
+    has_hardware_fn: bool,
+    fn_vk: u16,
 ) -> (Vec<KeyCapDef>, f32, f32) {
     let mut keys = Vec::with_capacity(110);
     let iso = layout.is_iso();
@@ -837,108 +852,46 @@ pub fn build_keyboard_layout(
         false,
     );
 
-    if compact_arrows {
-        push_key(
-            &mut keys,
-            VK_RMENU,
-            10.0,
-            alpha_y0 + 4.0,
-            1.0,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_APPS,
-            11.0,
-            alpha_y0 + 4.0,
-            1.0,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_RCONTROL,
-            12.0,
-            alpha_y0 + 4.0,
-            1.0,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_LEFT,
-            13.0,
-            alpha_y0 + 4.0,
-            1.0,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_DOWN,
-            14.0,
-            alpha_y0 + 4.0,
-            1.0,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_RIGHT,
-            15.0,
-            alpha_y0 + 4.0,
-            1.0,
-            1.0,
-            layout,
-            false,
-        );
+    // Right-hand modifiers. A hardware Fn key takes over the Menu slot on compact
+    // boards and the Right Win slot on wider ones.
+    let row_y = alpha_y0 + 4.0;
+    let (mod_w, replaced_vk) = if compact_arrows {
+        (1.0, VK_APPS)
     } else {
-        push_key(
-            &mut keys,
-            VK_RMENU,
-            10.0,
-            alpha_y0 + 4.0,
-            1.25,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_RWIN,
-            11.25,
-            alpha_y0 + 4.0,
-            1.25,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_APPS,
-            12.5,
-            alpha_y0 + 4.0,
-            1.25,
-            1.0,
-            layout,
-            false,
-        );
-        push_key(
-            &mut keys,
-            VK_RCONTROL,
-            13.75,
-            alpha_y0 + 4.0,
-            1.25,
-            1.0,
-            layout,
-            false,
-        );
+        (1.25, VK_RWIN)
+    };
+    push_key(&mut keys, VK_RMENU, 10.0, row_y, mod_w, 1.0, layout, false);
+
+    let fn_slot_x = 10.0 + mod_w;
+    if has_hardware_fn {
+        // CapsLock and the bottom-row Fn key must never share a code.
+        let effective_fn_vk = if fn_vk != 0 && fn_vk != VK_CAPITAL {
+            fn_vk
+        } else {
+            VK_HARDWARE_FN
+        };
+        keys.push(KeyCapDef {
+            vk: effective_fn_vk,
+            x: fn_slot_x,
+            y: row_y,
+            w: mod_w,
+            h: 1.0,
+            is_iso_enter: false,
+            primary_label: "Fn".to_string(),
+            shift_label: None,
+        });
+    } else {
+        push_key(&mut keys, replaced_vk, fn_slot_x, row_y, mod_w, 1.0, layout, false);
+    }
+
+    if compact_arrows {
+        push_key(&mut keys, VK_RCONTROL, 12.0, row_y, 1.0, 1.0, layout, false);
+        push_key(&mut keys, VK_LEFT, 13.0, row_y, 1.0, 1.0, layout, false);
+        push_key(&mut keys, VK_DOWN, 14.0, row_y, 1.0, 1.0, layout, false);
+        push_key(&mut keys, VK_RIGHT, 15.0, row_y, 1.0, 1.0, layout, false);
+    } else {
+        push_key(&mut keys, VK_APPS, 12.5, row_y, 1.25, 1.0, layout, false);
+        push_key(&mut keys, VK_RCONTROL, 13.75, row_y, 1.25, 1.0, layout, false);
     }
 
     // 7. Size-specific Nav Columns, Clusters, and Numpads
@@ -1073,6 +1026,33 @@ mod tests {
                         assert!(has_arrows);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_fn_toggle_changes_bottom_row_layout() {
+        let layout = KeyboardLayoutKind::QwertyAnsi;
+        let fn_vks = |keys: &[KeyCapDef]| -> Vec<u16> {
+            keys.iter()
+                .filter(|k| k.primary_label == "Fn")
+                .map(|k| k.vk)
+                .collect()
+        };
+
+        for size in KeyboardSize::ALL {
+            let (plain, _, _) = build_keyboard_layout_with_fn(size, layout, false, VK_HARDWARE_FN);
+            assert!(fn_vks(&plain).is_empty());
+
+            for (requested, expected) in [
+                (VK_HARDWARE_FN, VK_HARDWARE_FN),
+                (VK_CAPITAL, VK_HARDWARE_FN),
+                (0, VK_HARDWARE_FN),
+                (VK_RWIN, VK_RWIN),
+            ] {
+                let (keys, _, _) = build_keyboard_layout_with_fn(size, layout, true, requested);
+                assert_eq!(fn_vks(&keys), [expected]);
+                assert_eq!(keys.len(), plain.len());
             }
         }
     }

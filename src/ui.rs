@@ -3,8 +3,9 @@ use crate::hook::{
 };
 use crate::languages::{builtin_language_packs, find_language_pack, lookup_language_output};
 use crate::layout::{
-    build_keyboard_layout, selectable_vks, vk_friendly_name, KeyCapDef, VK_CAPITAL, VK_LCONTROL,
-    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    build_keyboard_layout_with_fn, selectable_vks, vk_friendly_name, KeyCapDef, VK_APPS,
+    VK_CAPITAL, VK_HARDWARE_FN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
+    VK_RSHIFT, VK_RWIN,
 };
 use crate::models::{
     default_fn_layer_binds, format_vk_short, BindrConfig, GameModeBehavior, HotkeyChord,
@@ -16,6 +17,54 @@ use egui::{Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
+
+/// Cohesive purple color-theory palette shared by panels, keycaps, badges and the setup flow.
+mod palette {
+    use eframe::egui::Color32;
+
+    // Deep violet surfaces
+    pub const PANEL_BG: Color32 = Color32::from_rgb(0x12, 0x0E, 0x1D);
+    pub const WINDOW_BG: Color32 = Color32::from_rgb(0x18, 0x12, 0x29);
+    pub const CARD_BG: Color32 = Color32::from_rgb(0x1A, 0x14, 0x29);
+    pub const SECTION_BG: Color32 = Color32::from_rgb(0x14, 0x0F, 0x22);
+    pub const INPUT_BG: Color32 = Color32::from_rgb(0x0D, 0x0A, 0x16);
+    pub const SUBTLE_LINE: Color32 = Color32::from_rgb(0x3A, 0x2E, 0x5C);
+
+    // Keyboard case & keycaps
+    pub const CASE_BG: Color32 = Color32::from_rgb(0x1B, 0x15, 0x2C);
+    pub const CASE_BORDER: Color32 = Color32::from_rgb(0x4D, 0x3C, 0x7A);
+    pub const SKIRT: Color32 = Color32::from_rgb(0x22, 0x1A, 0x38);
+    pub const KEYCAP_FILL: Color32 = Color32::from_rgb(0x31, 0x26, 0x50);
+    pub const MOD_FILL: Color32 = Color32::from_rgb(0x27, 0x1E, 0x40);
+    pub const KEY_BORDER: Color32 = Color32::from_rgb(0x55, 0x42, 0x84);
+    pub const KEY_TOP_EDGE: Color32 = Color32::from_rgb(0x6B, 0x55, 0xA0);
+    pub const KEY_HOVER: Color32 = Color32::from_rgb(0xB9, 0xA8, 0xE8);
+
+    // Amethyst primary accent
+    pub const AMETHYST: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+    pub const LAVENDER: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
+    pub const ROYAL: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
+    pub const LILAC: Color32 = Color32::from_rgb(0xC4, 0xB5, 0xFD);
+
+    // Complementary / split-complementary accents
+    pub const GOLD: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+    pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+    pub const EMERALD: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+    pub const CORAL: Color32 = Color32::from_rgb(0xFB, 0x71, 0x85);
+
+    // Text
+    pub const CREAM: Color32 = Color32::from_rgb(0xFA, 0xF5, 0xEE);
+    pub const TEXT_BODY: Color32 = Color32::from_rgb(0xE6, 0xDF, 0xF5);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xB8, 0xAE, 0xD0);
+}
+
+use palette::*;
+
+/// Length of the startup brand splash, in seconds.
+const INTRO_SPLASH_SECS: f32 = 1.6;
+/// Window during which the physical Fn compatibility check listens for a key, in seconds.
+const FN_CHECK_SECS: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceTab {
@@ -192,6 +241,12 @@ pub struct BindrApp {
     new_game_exe_input: String,
     lang_test_buffer: String,
     status_message: Option<String>,
+    brand_logo_tex: Option<egui::TextureHandle>,
+    show_intro_splash: bool,
+    intro_started_at: Instant,
+    show_setup_modal: bool,
+    fn_check_started_at: Option<Instant>,
+    fn_check_feedback: Option<String>,
 }
 
 impl BindrApp {
@@ -205,6 +260,20 @@ impl BindrApp {
 
         let selected_vk = VK_CAPITAL;
         let draft = ActionDraft::from_action(config.base_remaps.get(&selected_vk));
+        let show_setup_modal = !config.has_completed_setup;
+
+        let brand_logo_tex = eframe::icon_data::from_png_bytes(include_bytes!(
+            "../assets/brand_logo/bindr_brand_logo_512x512.png"
+        ))
+        .ok()
+        .map(|icon| {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            cc.egui_ctx
+                .load_texture("bindr_brand_logo", color_img, egui::TextureOptions::LINEAR)
+        });
 
         Self {
             config,
@@ -223,7 +292,388 @@ impl BindrApp {
                 "Type here! Press your Language Toggle hotkey (default Ctrl+Shift+L) to test Bangla (বাংলা) or other languages.",
             ),
             status_message: None,
+            brand_logo_tex,
+            show_intro_splash: true,
+            intro_started_at: Instant::now(),
+            show_setup_modal,
+            fn_check_started_at: None,
+            fn_check_feedback: None,
         }
+    }
+
+    /// Effective Virtual Fn trigger key (falls back to CapsLock when unset).
+    fn fn_trigger_vk(&self) -> u16 {
+        match self.config.capslock_fn.trigger_vk {
+            0 => VK_CAPITAL,
+            vk => vk,
+        }
+    }
+
+    /// Updates the Virtual Fn trigger and keeps a default quick-tap binding in sync
+    /// so switching away from CapsLock won't accidentally toggle CapsLock on quick taps.
+    fn set_fn_trigger(&mut self, new_trigger: u16) {
+        let prev_trigger = self.fn_trigger_vk();
+        self.config.capslock_fn.trigger_vk = new_trigger;
+        if self.config.capslock_fn.tap_action == RemapAction::Key(prev_trigger) {
+            self.config.capslock_fn.tap_action = if new_trigger == VK_HARDWARE_FN {
+                RemapAction::Disabled
+            } else {
+                RemapAction::Key(new_trigger)
+            };
+        }
+    }
+
+    fn start_fn_check(&mut self) {
+        self.fn_check_started_at = Some(Instant::now());
+        self.fn_check_feedback = None;
+        self.runtime.detected_fn_vk.store(0, Ordering::Relaxed);
+        self.runtime.fn_test_mode.store(true, Ordering::Relaxed);
+    }
+
+    /// Advances a running Fn compatibility check: applies a detected signal or times out.
+    fn poll_fn_check(&mut self, ctx: &egui::Context) {
+        let Some(started) = self.fn_check_started_at else {
+            return;
+        };
+        let vk = self.runtime.detected_fn_vk.swap(0, Ordering::Relaxed);
+        if vk != 0 {
+            self.finish_fn_check(ctx, Some(vk));
+        } else if started.elapsed().as_secs_f32() >= FN_CHECK_SECS {
+            self.finish_fn_check(ctx, None);
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Stores the Fn check result. `None` means no hardware Fn signal reached Windows.
+    fn finish_fn_check(&mut self, ctx: &egui::Context, detected: Option<u16>) {
+        self.runtime.fn_test_mode.store(false, Ordering::Relaxed);
+        self.fn_check_started_at = None;
+
+        let feedback = match detected {
+            Some(vk) if !is_regular_typing_key(vk) => {
+                self.config.capslock_fn.has_hardware_fn = true;
+                self.set_fn_trigger(vk);
+                "Detected physical Fn signal! Fn key added to your on-screen layout.".to_string()
+            }
+            other => {
+                self.config.capslock_fn.has_hardware_fn = false;
+                self.set_fn_trigger(VK_CAPITAL);
+                match other {
+                    Some(vk) => format!(
+                        "{} is a regular key, not an Fn signal — using CapsLock Virtual Fn (Fn key hidden from layout).",
+                        vk_friendly_name(vk, self.config.keyboard_layout)
+                    ),
+                    None => "Fn hidden by hardware — using CapsLock Virtual Fn (Fn key hidden from layout).".to_string(),
+                }
+            }
+        };
+        self.config.has_checked_fn = true;
+        self.status_message = Some(feedback.clone());
+        self.fn_check_feedback = Some(feedback);
+        self.commit_config(ctx);
+    }
+
+    fn complete_setup(&mut self, ctx: &egui::Context) {
+        if self.fn_check_started_at.take().is_some() {
+            self.runtime.fn_test_mode.store(false, Ordering::Relaxed);
+        }
+        self.config.has_completed_setup = true;
+        self.show_setup_modal = false;
+        self.status_message = Some(format!(
+            "Setup saved. Settings live in {}",
+            BindrConfig::options_txt_path().display()
+        ));
+        self.commit_config(ctx);
+    }
+
+    /// Hardware-Fn visibility checkbox plus the Virtual Fn trigger selector.
+    fn draw_fn_trigger_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id_salt: &str) {
+        let mut changed = ui
+            .checkbox(
+                &mut self.config.capslock_fn.has_hardware_fn,
+                "Show Fn key on visual keyboard layout",
+            )
+            .changed();
+
+        let current = self.fn_trigger_vk();
+        let hardware_vk = if matches!(current, VK_CAPITAL | VK_RMENU | VK_APPS | VK_RCONTROL) {
+            VK_HARDWARE_FN
+        } else {
+            current
+        };
+        ui.horizontal(|ui| {
+            ui.label("Virtual Fn trigger:");
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(fn_trigger_label(current))
+                .show_ui(ui, |ui| {
+                    for vk in [VK_CAPITAL, VK_RMENU, VK_APPS, VK_RCONTROL, hardware_vk] {
+                        if ui
+                            .selectable_label(current == vk, fn_trigger_label(vk))
+                            .clicked()
+                            && current != vk
+                        {
+                            self.set_fn_trigger(vk);
+                            if vk == hardware_vk {
+                                self.config.capslock_fn.has_hardware_fn = true;
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        if changed {
+            self.config.has_checked_fn = true;
+            self.commit_config(ctx);
+        }
+    }
+
+    fn draw_intro_splash(&mut self, ctx: &egui::Context) {
+        let elapsed = self.intro_started_at.elapsed().as_secs_f32();
+        let skipped = ctx.input(|i| {
+            i.pointer.any_click()
+                || i.key_pressed(egui::Key::Enter)
+                || i.key_pressed(egui::Key::Space)
+                || i.key_pressed(egui::Key::Escape)
+        });
+        if skipped || elapsed >= INTRO_SPLASH_SECS {
+            self.show_intro_splash = false;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.request_repaint();
+
+        let fade = (elapsed / 0.35).clamp(0.0, 1.0);
+        let progress = (elapsed / INTRO_SPLASH_SECS).clamp(0.0, 1.0);
+        let logo_id = self.brand_logo_tex.as_ref().map(|t| t.id());
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(PANEL_BG))
+            .show(ctx, |ui| {
+                let painter = ui.painter();
+                let center = ui.max_rect().center();
+                let logo_rect =
+                    Rect::from_center_size(Pos2::new(center.x, center.y - 80.0), Vec2::splat(220.0));
+
+                painter.circle_filled(
+                    logo_rect.center(),
+                    150.0,
+                    Color32::from_rgba_unmultiplied(0x8B, 0x5C, 0xF6, (26.0 * fade) as u8),
+                );
+                if let Some(id) = logo_id {
+                    painter.image(
+                        id,
+                        logo_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE.gamma_multiply(fade),
+                    );
+                }
+                painter.text(
+                    Pos2::new(center.x, logo_rect.max.y + 14.0),
+                    egui::Align2::CENTER_TOP,
+                    "BINDR",
+                    FontId::proportional(34.0),
+                    CREAM.gamma_multiply(fade),
+                );
+                painter.text(
+                    Pos2::new(center.x, logo_rect.max.y + 58.0),
+                    egui::Align2::CENTER_TOP,
+                    "Remap any key • 60% Virtual Fn • Instant Unicode",
+                    FontId::proportional(15.0),
+                    TEXT_MUTED.gamma_multiply(fade),
+                );
+
+                // Amethyst-to-gold progress bar
+                let track = Rect::from_center_size(
+                    Pos2::new(center.x, logo_rect.max.y + 102.0),
+                    Vec2::new(260.0, 6.0),
+                );
+                painter.rect_filled(track, Rounding::same(3.0), SKIRT);
+                let fill = Rect::from_min_size(
+                    track.min,
+                    Vec2::new(track.width() * progress, track.height()),
+                );
+                let end_color = lerp_color(AMETHYST, GOLD, progress);
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(fill.left_top(), AMETHYST);
+                mesh.colored_vertex(fill.right_top(), end_color);
+                mesh.colored_vertex(fill.right_bottom(), end_color);
+                mesh.colored_vertex(fill.left_bottom(), AMETHYST);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(egui::Shape::mesh(mesh));
+            });
+    }
+
+    fn draw_setup_modal(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        // Dim everything behind the card (panels sit below this layer, windows above it).
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::PanelResizeLine,
+            egui::Id::new("bindr_setup_backdrop"),
+        ))
+        .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(185));
+
+        let logo_id = self.brand_logo_tex.as_ref().map(|t| t.id());
+        let body_max_h = (screen.height() - 80.0).max(240.0);
+
+        egui::Window::new("bindr_discord_setup_modal")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .movable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(490.0)
+            .max_width(490.0)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.5_f32, AMETHYST))
+                    .rounding(12.0)
+                    .inner_margin(egui::Margin::same(20.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("setup_modal_scroll")
+                    .max_height(body_max_h)
+                    .show(ui, |ui| self.draw_setup_modal_body(ui, ctx, logo_id));
+            });
+    }
+
+    fn draw_setup_modal_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        logo_id: Option<egui::TextureId>,
+    ) {
+        ui.set_width(490.0);
+
+        // Header
+        ui.vertical_centered(|ui| {
+            if let Some(id) = logo_id {
+                ui.add(egui::Image::new((id, Vec2::splat(96.0))));
+            }
+            ui.add_space(6.0);
+            draw_pill(ui, "WELCOME TO BINDR", LAVENDER);
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Choose Your Layout & UI Design")
+                    .heading()
+                    .strong()
+                    .color(CREAM),
+            );
+        });
+        ui.add_space(12.0);
+
+        // Section 1: physical Fn key check
+        section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("1 · Physical Fn Key Check").strong().color(CREAM));
+            ui.label(
+                egui::RichText::new(
+                    "Some keyboards hide Fn from Windows, while others expose it. Checking sets the right layout on screen.",
+                )
+                .small()
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(started) = self.fn_check_started_at {
+                    let remaining = (FN_CHECK_SECS - started.elapsed().as_secs_f32()).max(0.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Press your physical Fn key now... ({remaining:.1}s)"
+                        ))
+                        .strong()
+                        .color(GOLD),
+                    );
+                } else if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Test My Physical Fn Key (3s Check)")
+                                .strong()
+                                .color(CREAM),
+                        )
+                        .fill(ROYAL),
+                    )
+                    .clicked()
+                {
+                    self.start_fn_check();
+                }
+                if ui.button("No Fn Signal / Use CapsLock").clicked() {
+                    self.finish_fn_check(ctx, None);
+                }
+            });
+            if let Some(msg) = &self.fn_check_feedback {
+                let col = if self.config.capslock_fn.has_hardware_fn {
+                    EMERALD
+                } else {
+                    GOLD
+                };
+                ui.label(egui::RichText::new(msg).small().color(col));
+            }
+            ui.add_space(6.0);
+            self.draw_fn_trigger_controls(ui, ctx, "setup_fn_trigger_combo");
+        });
+        ui.add_space(10.0);
+
+        // Section 2: UI design choice
+        section_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("2 · UI Design").strong().color(CREAM));
+            ui.add_space(6.0);
+            let current = self.config.ui_mode;
+            let mut picked: Option<UiMode> = None;
+            ui.columns(2, |cols| {
+                if design_card(
+                    &mut cols[0],
+                    "Minimalistic",
+                    "Flat 2D schematic • Zero extra repaints • Best for older/low-spec PCs",
+                    current == UiMode::Minimalistic,
+                ) {
+                    picked = Some(UiMode::Minimalistic);
+                }
+                if design_card(
+                    &mut cols[1],
+                    "Rich Native",
+                    "3D Amethyst keycaps • Dual legends • Live keypress glow",
+                    current == UiMode::RichNative,
+                ) {
+                    picked = Some(UiMode::RichNative);
+                }
+            });
+            if let Some(mode) = picked.filter(|m| *m != current) {
+                self.config.ui_mode = mode;
+                self.commit_config(ctx);
+            }
+        });
+        ui.add_space(14.0);
+
+        // Action footer
+        let cta = egui::Button::new(
+            egui::RichText::new("Save & Enter Bindr")
+                .strong()
+                .size(15.0)
+                .color(CREAM),
+        )
+        .fill(ROYAL)
+        .stroke(Stroke::new(1.0_f32, LAVENDER))
+        .rounding(8.0);
+        if ui.add_sized([ui.available_width(), 40.0], cta).clicked() {
+            self.complete_setup(ctx);
+        }
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Saved to {}",
+                    BindrConfig::options_txt_path().display()
+                ))
+                .small()
+                .color(TEXT_MUTED),
+            );
+        });
     }
 
     fn commit_config(&mut self, ctx: &egui::Context) {
@@ -300,37 +750,25 @@ impl BindrApp {
         let active_pack = find_language_pack(&active_lang_id);
 
         ui.horizontal_wrapped(|ui| {
-            ui.heading(egui::RichText::new("BINDR").strong());
+            ui.heading(egui::RichText::new("BINDR").strong().color(CREAM));
             if self.is_admin {
-                ui.label(
-                    egui::RichText::new("[Administrator]")
-                        .small()
-                        .color(Color32::from_rgb(245, 175, 65)),
-                );
+                ui.label(egui::RichText::new("[Administrator]").small().color(GOLD));
             } else {
-                ui.label(
-                    egui::RichText::new("[Standard User]")
-                        .small()
-                        .color(Color32::from_rgb(130, 195, 145)),
-                );
+                ui.label(egui::RichText::new("[Standard User]").small().color(EMERALD));
             }
 
             ui.separator();
 
             // Engine status pill & Pause toggle
             let (status_text, status_color) = if panic {
-                ("PAUSED (PANIC)", Color32::from_rgb(220, 65, 65))
+                ("PAUSED (PANIC)", CORAL)
             } else if paused {
-                ("PAUSED", Color32::from_rgb(215, 160, 55))
+                ("PAUSED", AMBER)
             } else {
                 match game_mode {
-                    GameModeBehavior::Normal => ("ACTIVE", Color32::from_rgb(65, 190, 115)),
-                    GameModeBehavior::GamingSafe => {
-                        ("GAMING SAFE", Color32::from_rgb(235, 140, 50))
-                    }
-                    GameModeBehavior::FullPause => {
-                        ("PAUSED (GAME)", Color32::from_rgb(150, 150, 160))
-                    }
+                    GameModeBehavior::Normal => ("ACTIVE", EMERALD),
+                    GameModeBehavior::GamingSafe => ("GAMING SAFE", CORAL),
+                    GameModeBehavior::FullPause => ("PAUSED (GAME)", TEXT_MUTED),
                 }
             };
 
@@ -362,11 +800,7 @@ impl BindrApp {
             } else {
                 "LANG: OFF".to_string()
             };
-            let lang_color = if lang_on {
-                Color32::from_rgb(80, 185, 250)
-            } else {
-                Color32::GRAY
-            };
+            let lang_color = if lang_on { LAVENDER } else { TEXT_MUTED };
             if ui
                 .button(egui::RichText::new(lang_label).color(lang_color))
                 .on_hover_text(format!(
@@ -396,6 +830,14 @@ impl BindrApp {
                     self.config.ui_mode = next_mode;
                     self.config.has_completed_setup = true;
                     self.commit_config(ctx);
+                }
+
+                if ui
+                    .button(egui::RichText::new("Setup / Fn Check").color(LILAC))
+                    .on_hover_text("Reopen the layout, Fn key and UI design setup")
+                    .clicked()
+                {
+                    self.show_setup_modal = true;
                 }
 
                 let remaps_count = self.runtime.total_remaps_fired.load(Ordering::Relaxed);
@@ -464,7 +906,7 @@ impl BindrApp {
             if ui
                 .button(
                     egui::RichText::new(detect_label).color(if detecting {
-                        Color32::from_rgb(245, 190, 65)
+                        GOLD
                     } else {
                         ui.visuals().text_color()
                     }),
@@ -478,49 +920,13 @@ impl BindrApp {
         });
     }
 
-    fn draw_setup_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.config.has_completed_setup {
-            return;
-        }
-        egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(28, 34, 46))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(75, 140, 220)))
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.strong("Welcome to Bindr — Choose Your UI Performance Profile (you can switch anytime)");
-                        ui.label("Select Minimalistic Mode for maximum speed on older/low-spec hardware, or Rich Native for mechanical keycap styling and live key illumination.");
-                    });
-                });
-                ui.add_space(6.0);
-                ui.columns(2, |cols| {
-                    cols[0].group(|ui| {
-                        ui.strong("Minimalistic Mode (Recommended for Older PCs)");
-                        ui.label("Flat 2D schematic, zero glow effects, event-driven repaints only (~2 MB RAM).");
-                        if ui.button("Use Minimalistic Mode").clicked() {
-                            self.config.ui_mode = UiMode::Minimalistic;
-                            self.config.has_completed_setup = true;
-                            self.commit_config(ctx);
-                        }
-                    });
-                    cols[1].group(|ui| {
-                        ui.strong("Rich Native Mode (Modern Desktop)");
-                        ui.label("Styled 3D mechanical keycaps, dual-legend overlays, and live key-press illumination.");
-                        if ui.button("Use Rich Native Mode").clicked() {
-                            self.config.ui_mode = UiMode::RichNative;
-                            self.config.has_completed_setup = true;
-                            self.commit_config(ctx);
-                        }
-                    });
-                });
-            });
-        ui.add_space(6.0);
-    }
-
     fn draw_visual_keyboard(&mut self, ui: &mut egui::Ui) {
-        let (keycaps, board_w, board_h) =
-            build_keyboard_layout(self.config.keyboard_size, self.config.keyboard_layout);
+        let (keycaps, board_w, board_h) = build_keyboard_layout_with_fn(
+            self.config.keyboard_size,
+            self.config.keyboard_layout,
+            self.config.capslock_fn.has_hardware_fn,
+            self.config.capslock_fn.trigger_vk,
+        );
         let is_rich = self.config.ui_mode == UiMode::RichNative;
 
         let avail_w = ui.available_width().max(320.0);
@@ -548,20 +954,11 @@ impl BindrApp {
         let painter = ui.painter_at(canvas_rect);
 
         // Keyboard case background
-        let case_bg = if is_rich {
-            Color32::from_rgb(22, 25, 33)
-        } else {
-            Color32::from_rgb(24, 24, 26)
-        };
-        let case_border = if is_rich {
-            Stroke::new(1.5_f32, Color32::from_rgb(60, 70, 92))
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 75))
-        };
+        let case_border = Stroke::new(if is_rich { 1.5_f32 } else { 1.0_f32 }, CASE_BORDER);
         painter.rect(
             canvas_rect,
             Rounding::same(if is_rich { 10.0 } else { 3.0 }),
-            case_bg,
+            CASE_BG,
             case_border,
         );
 
@@ -618,51 +1015,53 @@ impl BindrApp {
         custom_lang_map: Option<&std::collections::BTreeMap<u16, String>>,
         fn_held_now: bool,
     ) -> (Option<String>, Color32, Option<Color32>) {
+        let fn_trigger_vk = self.fn_trigger_vk();
+        let fn_cfg = &self.config.capslock_fn;
+        let is_hardware_fn_cap = fn_cfg.has_hardware_fn && cap.vk == VK_HARDWARE_FN;
+        let is_fn_key = cap.vk == fn_trigger_vk || is_hardware_fn_cap;
+        let fn_color = if fn_held_now { GOLD } else { AMBER };
+
         match self.layer_view {
             LayerView::Base => {
                 if let Some(action) = self.config.base_remaps.get(&cap.vk) {
-                    let is_media = matches!(action, RemapAction::Media(_));
-                    let col = if is_media {
-                        Color32::from_rgb(75, 210, 140)
+                    let col = if matches!(action, RemapAction::Media(_)) {
+                        EMERALD
                     } else {
-                        Color32::from_rgb(80, 195, 255)
+                        LAVENDER
                     };
                     (Some(action.short_summary()), col, Some(col))
-                } else if cap.vk == VK_CAPITAL && self.config.capslock_fn.enabled {
-                    let col = if fn_held_now {
-                        Color32::from_rgb(255, 195, 70)
+                } else if is_fn_key && (fn_cfg.enabled || is_hardware_fn_cap) {
+                    let label = if fn_cfg.enabled && cap.vk == fn_trigger_vk {
+                        "FN HOLD"
                     } else {
-                        Color32::from_rgb(235, 165, 60)
+                        "FN KEY"
                     };
-                    (Some("FN HOLD".to_string()), col, Some(col))
+                    (Some(label.to_string()), fn_color, Some(fn_color))
                 } else {
-                    (None, Color32::GRAY, None)
+                    (None, TEXT_MUTED, None)
                 }
             }
             LayerView::FnCapsLock => {
-                if cap.vk == VK_CAPITAL {
-                    let col = Color32::from_rgb(245, 175, 55);
-                    (Some("FN KEY".to_string()), col, Some(col))
-                } else if let Some(action) = self.config.capslock_fn.layer_binds.get(&cap.vk) {
-                    let is_media = matches!(action, RemapAction::Media(_));
-                    let col = if is_media {
-                        Color32::from_rgb(75, 210, 140)
+                if is_fn_key {
+                    (Some("FN KEY".to_string()), GOLD, Some(GOLD))
+                } else if let Some(action) = fn_cfg.layer_binds.get(&cap.vk) {
+                    let col = if matches!(action, RemapAction::Media(_)) {
+                        EMERALD
                     } else {
-                        Color32::from_rgb(245, 180, 75)
+                        AMBER
                     };
                     (Some(action.short_summary()), col, Some(col))
                 } else {
-                    (None, Color32::GRAY, None)
+                    (None, TEXT_MUTED, None)
                 }
             }
             LayerView::LanguagePreview => {
                 if let Some(pack) = active_pack {
                     if let Some(out) = lookup_language_output(pack, custom_lang_map, cap.vk, false) {
-                        let col = Color32::from_rgb(130, 200, 255);
-                        return (Some(out), col, Some(col));
+                        return (Some(out), LILAC, Some(LILAC));
                     }
                 }
-                (None, Color32::GRAY, None)
+                (None, TEXT_MUTED, None)
             }
         }
     }
@@ -708,8 +1107,12 @@ impl BindrApp {
                 self.layer_view = LayerView::Base;
                 self.select_key(self.selected_vk);
             }
+            let fn_layer_label = format!(
+                "Fn Layer (Hold {})",
+                fn_trigger_label(self.fn_trigger_vk())
+            );
             if ui
-                .selectable_label(is_fn_layer, "Fn Layer (Hold CapsLock)")
+                .selectable_label(is_fn_layer, fn_layer_label)
                 .clicked()
             {
                 self.layer_view = LayerView::FnCapsLock;
@@ -722,11 +1125,14 @@ impl BindrApp {
         ui.columns(2, |cols| {
             // Left column: Selected key binding editor
             cols[0].group(|ui| {
-                ui.strong(if self.layer_view == LayerView::FnCapsLock {
-                    "Action while holding CapsLock + this key"
+                if self.layer_view == LayerView::FnCapsLock {
+                    ui.strong(format!(
+                        "Action while holding {} + this key",
+                        fn_trigger_label(self.fn_trigger_vk())
+                    ));
                 } else {
-                    "Base Layer Key Remap"
-                });
+                    ui.strong("Base Layer Key Remap");
+                }
                 ui.add_space(4.0);
 
                 render_action_draft_editor(ui, &mut self.draft, self.config.keyboard_layout);
@@ -838,6 +1244,14 @@ impl BindrApp {
                         Some("Restored default 60% CapsLock Virtual Fn preset.".to_string());
                     self.commit_config(ctx);
                 }
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Virtual Fn Trigger & Hardware Fn")
+                        .strong()
+                        .color(GOLD),
+                );
+                self.draw_fn_trigger_controls(ui, ctx, "inspector_fn_trigger_combo");
             });
         });
     }
@@ -868,7 +1282,7 @@ impl BindrApp {
                 ui.strong(&sc.name);
                 ui.label(format!("[{}]", sc.trigger.display()));
                 ui.label("->");
-                ui.colored_label(Color32::from_rgb(80, 210, 145), sc.action.short_summary());
+                ui.colored_label(EMERALD, sc.action.short_summary());
                 if ui.button("Remove").clicked() {
                     remove_idx = Some(idx);
                 }
@@ -1203,10 +1617,7 @@ impl BindrApp {
             cols[1].group(|ui| {
                 ui.strong("Emergency Panic Kill-Switch");
                 ui.label("Hardcoded & un-remappable safety shortcut:");
-                ui.colored_label(
-                    Color32::from_rgb(245, 130, 120),
-                    "Press Left Ctrl + Left Alt + Backspace anytime",
-                );
+                ui.colored_label(CORAL, "Press Left Ctrl + Left Alt + Backspace anytime");
                 ui.label("Immediately pauses all remapping, turns off Language Swap, and releases held keys.");
 
                 if self.runtime.panic_triggered.load(Ordering::Relaxed)
@@ -1220,12 +1631,12 @@ impl BindrApp {
                 ui.strong("Windows Privileges (Admin vs Standard User)");
                 if self.is_admin {
                     ui.colored_label(
-                        Color32::from_rgb(245, 175, 65),
+                        GOLD,
                         "Running as Administrator: Can remap keys inside elevated apps & terminals.",
                     );
                 } else {
                     ui.colored_label(
-                        Color32::from_rgb(130, 200, 145),
+                        EMERALD,
                         "Running as Standard User (Recommended): No UAC prompts and friendlier for anti-cheat games.",
                     );
                     ui.label("If you need remaps inside Run-as-Administrator apps, elevate on demand:");
@@ -1237,6 +1648,17 @@ impl BindrApp {
                         }
                     }
                 }
+
+                ui.separator();
+                ui.strong("Persistent Settings Storage");
+                ui.label(
+                    egui::RichText::new(format!(
+                        "All settings are saved to: {}",
+                        BindrConfig::options_txt_path().display()
+                    ))
+                    .small()
+                    .color(TEXT_MUTED),
+                );
             });
         });
     }
@@ -1245,9 +1667,17 @@ impl BindrApp {
 impl eframe::App for BindrApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_hook_captures(ctx);
+        self.poll_fn_check(ctx);
+
+        if self.show_intro_splash {
+            self.draw_intro_splash(ctx);
+            return;
+        }
+
+        let modal_open = self.show_setup_modal;
 
         egui::TopBottomPanel::top("bindr_top_bar").show(ctx, |ui| {
-            self.draw_top_bar(ui, ctx);
+            ui.add_enabled_ui(!modal_open, |ui| self.draw_top_bar(ui, ctx));
         });
 
         egui::TopBottomPanel::bottom("bindr_status_footer").show(ctx, |ui| {
@@ -1267,12 +1697,104 @@ impl eframe::App for BindrApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            self.draw_setup_banner(ui, ctx);
-            self.draw_visual_keyboard(ui);
-            ui.add_space(6.0);
-            self.draw_workspace_tabs(ui, ctx);
+            ui.add_enabled_ui(!modal_open, |ui| {
+                self.draw_visual_keyboard(ui);
+                ui.add_space(6.0);
+                self.draw_workspace_tabs(ui, ctx);
+            });
         });
+
+        if modal_open {
+            self.draw_setup_modal(ctx);
+        }
     }
+}
+
+/// Human-readable name for a Virtual Fn trigger key.
+fn fn_trigger_label(vk: u16) -> String {
+    match vk {
+        0 | VK_CAPITAL => "CapsLock".to_string(),
+        VK_RMENU => "Right Alt".to_string(),
+        VK_APPS => "Menu".to_string(),
+        VK_RCONTROL => "Right Ctrl".to_string(),
+        other => format!("Hardware Fn (VK 0x{other:02X})"),
+    }
+}
+
+/// Keys that produce normal typing input and must never be adopted as an Fn trigger.
+fn is_regular_typing_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08 | 0x09
+            | 0x0D
+            | 0x1B
+            | 0x20
+            | VK_CAPITAL
+            | 0x30..=0x39
+            | 0x41..=0x5A
+            | 0x60..=0x6F
+            | 0xBA..=0xC0
+            | 0xDB..=0xDF
+    )
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+fn section_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(SECTION_BG)
+        .stroke(Stroke::new(1.0_f32, SUBTLE_LINE))
+        .rounding(10.0)
+        .inner_margin(egui::Margin::same(12.0))
+}
+
+/// Small rounded label pill, centered by the surrounding layout.
+fn draw_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), color);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + Vec2::new(22.0, 8.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        Rounding::same(rect.height() * 0.5),
+        Color32::from_rgba_unmultiplied(0x8B, 0x5C, 0xF6, 40),
+        Stroke::new(1.0_f32, AMETHYST),
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, color);
+}
+
+/// Selectable UI-design card used in the setup modal. Returns `true` when clicked.
+fn design_card(ui: &mut egui::Ui, title: &str, desc: &str, selected: bool) -> bool {
+    let (fill, stroke, dot) = if selected {
+        (
+            Color32::from_rgba_unmultiplied(0x7C, 0x3A, 0xED, 60),
+            Stroke::new(2.0_f32, AMETHYST),
+            LAVENDER,
+        )
+    } else {
+        (SECTION_BG, Stroke::new(1.0_f32, KEY_BORDER), TEXT_MUTED)
+    };
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(10.0)
+        .inner_margin(egui::Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("●").color(dot));
+                ui.label(egui::RichText::new(title).strong().color(CREAM));
+            });
+            ui.label(egui::RichText::new(desc).small().color(TEXT_MUTED));
+        })
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn render_action_draft_editor(
@@ -1449,29 +1971,29 @@ fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDra
     );
 
     let base_fill = if physically_held {
-        Color32::from_rgb(56, 128, 220)
+        ROYAL
     } else if let Some(t) = tint {
         if is_rich {
-            Color32::from_rgba_unmultiplied(t.r(), t.g(), t.b(), 45)
+            lerp_color(KEYCAP_FILL, t, 0.22)
         } else {
-            Color32::from_rgb(38, 46, 56)
+            MOD_FILL
         }
     } else if is_mod {
-        Color32::from_rgb(36, 40, 50)
+        MOD_FILL
     } else {
-        Color32::from_rgb(46, 51, 63)
+        KEYCAP_FILL
     };
 
     let border_stroke = if selected {
-        Stroke::new(2.0_f32, Color32::from_rgb(95, 185, 255))
+        Stroke::new(2.0_f32, LAVENDER)
     } else if physically_held {
-        Stroke::new(1.8_f32, Color32::from_rgb(140, 210, 255))
+        Stroke::new(1.8_f32, LILAC)
     } else if hovered {
-        Stroke::new(1.4_f32, Color32::from_rgb(170, 185, 210))
+        Stroke::new(1.4_f32, KEY_HOVER)
     } else if let Some(t) = tint {
         Stroke::new(1.2_f32, t)
     } else {
-        Stroke::new(1.0_f32, Color32::from_rgb(76, 84, 102))
+        Stroke::new(1.0_f32, KEY_BORDER)
     };
 
     let label_rect = if cap.is_iso_enter {
@@ -1513,24 +2035,14 @@ fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDra
 
         if is_rich {
             // Outer keycap skirt + raised mechanical inner top face
-            let skirt = Color32::from_rgb(27, 31, 40);
-            painter.rect(
-                outer,
-                Rounding::same(6.0),
-                skirt,
-                border_stroke,
-            );
+            painter.rect(outer, Rounding::same(6.0), SKIRT, border_stroke);
             let inner = outer.shrink2(Vec2::new(3.0, 2.5)).translate(Vec2::new(0.0, -1.5));
-            let top_fill = if physically_held {
-                Color32::from_rgb(80, 155, 245)
-            } else {
-                base_fill
-            };
+            let top_edge = if physically_held { LILAC } else { KEY_TOP_EDGE };
             painter.rect(
                 inner,
                 Rounding::same(4.0),
-                top_fill,
-                Stroke::new(0.8_f32, Color32::from_rgb(95, 105, 125)),
+                base_fill,
+                Stroke::new(0.8_f32, top_edge),
             );
             inner
         } else {
@@ -1547,7 +2059,7 @@ fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDra
     let text_color = if physically_held {
         Color32::WHITE
     } else {
-        Color32::from_rgb(232, 236, 245)
+        CREAM
     };
     let font_main = FontId::proportional((unit_px * 0.27).clamp(9.0, 13.5));
     let font_small = FontId::proportional((unit_px * 0.21).clamp(7.5, 10.5));
@@ -1559,7 +2071,7 @@ fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDra
             egui::Align2::LEFT_TOP,
             &cap.primary_label,
             font_small.clone(),
-            Color32::from_rgb(165, 175, 195),
+            TEXT_MUTED,
         );
         let badge_font = if badge_txt.chars().count() <= 2 {
             FontId::proportional((unit_px * 0.34).clamp(10.0, 16.0))
@@ -1579,7 +2091,7 @@ fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDra
             egui::Align2::LEFT_TOP,
             shift_lbl,
             font_small,
-            Color32::from_rgb(160, 170, 190),
+            TEXT_MUTED,
         );
         painter.text(
             Pos2::new(label_rect.min.x + 4.0, label_rect.max.y - 3.0),
@@ -1601,23 +2113,44 @@ fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDra
 
 fn apply_ui_visuals(ctx: &egui::Context, mode: UiMode) {
     let mut visuals = egui::Visuals::dark();
-    match mode {
-        UiMode::Minimalistic => {
-            visuals.panel_fill = Color32::from_rgb(20, 20, 22);
-            visuals.window_fill = Color32::from_rgb(22, 22, 25);
-            visuals.widgets.noninteractive.rounding = Rounding::same(2.0);
-            visuals.widgets.inactive.rounding = Rounding::same(2.0);
-            visuals.widgets.hovered.rounding = Rounding::same(2.0);
-            visuals.widgets.active.rounding = Rounding::same(2.0);
-        }
-        UiMode::RichNative => {
-            visuals.panel_fill = Color32::from_rgb(17, 20, 27);
-            visuals.window_fill = Color32::from_rgb(22, 26, 35);
-            visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
-            visuals.widgets.inactive.rounding = Rounding::same(6.0);
-            visuals.widgets.hovered.rounding = Rounding::same(6.0);
-            visuals.widgets.active.rounding = Rounding::same(6.0);
-        }
+    visuals.panel_fill = PANEL_BG;
+    visuals.window_fill = WINDOW_BG;
+    visuals.window_stroke = Stroke::new(1.0_f32, CASE_BORDER);
+    visuals.faint_bg_color = Color32::from_rgb(0x1E, 0x17, 0x31);
+    visuals.extreme_bg_color = INPUT_BG;
+    visuals.hyperlink_color = LAVENDER;
+    visuals.selection.bg_fill = ROYAL;
+    visuals.selection.stroke = Stroke::new(1.0_f32, LILAC);
+
+    let radius = match mode {
+        UiMode::Minimalistic => 2.0,
+        UiMode::RichNative => 6.0,
+    };
+    let w = &mut visuals.widgets;
+    w.noninteractive.bg_fill = WINDOW_BG;
+    w.noninteractive.weak_bg_fill = WINDOW_BG;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, SUBTLE_LINE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_BODY);
+    w.inactive.bg_fill = MOD_FILL;
+    w.inactive.weak_bg_fill = Color32::from_rgb(0x2A, 0x20, 0x45);
+    w.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_BODY);
+    w.hovered.bg_fill = Color32::from_rgb(0x3A, 0x2C, 0x60);
+    w.hovered.weak_bg_fill = Color32::from_rgb(0x3A, 0x2C, 0x60);
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, AMETHYST);
+    w.hovered.fg_stroke = Stroke::new(1.5_f32, CREAM);
+    w.active.bg_fill = ROYAL;
+    w.active.weak_bg_fill = ROYAL;
+    w.active.bg_stroke = Stroke::new(1.0_f32, LILAC);
+    w.active.fg_stroke = Stroke::new(2.0_f32, CREAM);
+    w.open.weak_bg_fill = Color32::from_rgb(0x2E, 0x23, 0x4D);
+    for wv in [
+        &mut w.noninteractive,
+        &mut w.inactive,
+        &mut w.hovered,
+        &mut w.active,
+        &mut w.open,
+    ] {
+        wv.rounding = Rounding::same(radius);
     }
     ctx.set_visuals(visuals);
 }

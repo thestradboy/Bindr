@@ -4,7 +4,7 @@
 
 ### Remap any key, unlock 60% layers, control background media, and type across languages — built natively in Rust.
 
-[![Release](https://img.shields.io/badge/RELEASE-v1.0.0-3b82f6?style=flat-square&labelColor=18181b)](https://github.com/thestradboy/Bindr/releases/latest)
+[![Release](https://img.shields.io/badge/RELEASE-v2.0.0-8b5cf6?style=flat-square&labelColor=18181b)](https://github.com/thestradboy/Bindr/releases/latest)
 ![Status](https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-f59e0b?style=flat-square&labelColor=18181b)
 ![Engine](https://img.shields.io/badge/ENGINE-RUST%20%2B%20WIN32-7c3aed?style=flat-square&labelColor=18181b)
 ![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS%2010%20%2F%2011-0ea5e9?style=flat-square&labelColor=18181b)
@@ -17,7 +17,7 @@
 ---
 
 > [!IMPORTANT]
-> **v1.0.0 is now available in [Releases](https://github.com/thestradboy/Bindr/releases/latest)!** This is the first public release—visual polish, UI upgrades, and new user-requested features are actively in the works.
+> **v2.0.0 is now available in [Releases](https://github.com/thestradboy/Bindr/releases/latest)!** Now featuring persistent `%APPDATA%\Bindr\options.txt` settings, an animated brand logo intro, a Discord-style setup & `Fn`-key detector popup, separate `Fn` keyboard layouts, and a color-theory purple theme.
 
 ---
 
@@ -37,12 +37,12 @@ Grab the latest build directly from the [GitHub Releases](https://github.com/the
 
 | Package | Format | Notes |
 | :--- | :--- | :--- |
-| **[Bindr-v1.0.0-windows-x64.zip](https://github.com/thestradboy/Bindr/releases/download/v1.0.0/Bindr-v1.0.0-windows-x64.zip)** | Portable `.zip` | Extract anywhere and run `Bindr.exe` (includes `README.md` & `bindr.ico`) |
-| **[Bindr.exe](https://github.com/thestradboy/Bindr/releases/download/v1.0.0/Bindr.exe)** | Standalone `.exe` | Single portable Windows x64 executable — no installer required |
+| **[Bindr-v2.0.0-windows-x64.zip](https://github.com/thestradboy/Bindr/releases/download/v2.0.0/Bindr-v2.0.0-windows-x64.zip)** | Portable `.zip` | Extract anywhere and run `Bindr.exe` (includes `README.md` & `bindr.ico`) |
+| **[Bindr.exe](https://github.com/thestradboy/Bindr/releases/download/v2.0.0/Bindr.exe)** | Standalone `.exe` | Single portable Windows x64 executable — no installer required |
 
-1. Download **Bindr-v1.0.0-windows-x64.zip** (or standalone **Bindr.exe**).
+1. Download **Bindr-v2.0.0-windows-x64.zip** (or standalone **Bindr.exe**).
 2. Extract the zip to a folder of your choice and launch **`Bindr.exe`**.
-3. Pick **Minimalistic Mode** (older/low-spec PCs) or **Rich Native Mode** on first launch, choose your keyboard size and layout, and start binding.
+3. Run the 3-second **`Fn` Key Compatibility Check** and choose **Minimalistic Mode** or **Rich Native Mode** in the setup popup. Your preferences persist across updates in `%APPDATA%\Bindr\options.txt`.
 
 > [!NOTE]
 > Verify your download anytime using `SHA256SUMS.txt` attached to each release.
@@ -126,10 +126,11 @@ cargo build --release
 - [x] CapsLock Tap-Hold Virtual Fn Layer & global media shortcuts
 - [x] Hotkey-gated direct Unicode Language Swap + custom per-key overrides
 - [x] Gaming Safe auto-detection, on-demand elevation & panic kill-switch
-- [x] Packaged GitHub Releases (v1.0.0 portable zip & standalone executable)
+- [x] Packaged GitHub Releases (portable zip & standalone executable)
+- [x] Persistent `%APPDATA%\Bindr\options.txt` storage, Brand Logo intro, Discord-style setup modal with `Fn` key check & purple theme
 - [ ] System tray minimize-to-background mode & start-on-login toggle
 - [ ] Per-app profile switching beyond Gaming Safe mode
-- [ ] Visual UI refinements & installer package
+- [ ] Next-gen UI overhaul & installer package
 
 ---
 
