@@ -4,11 +4,11 @@
 
 ### Remap any key, unlock 60% layers, control background media, and type across languages — built natively in Rust.
 
-[![Release](https://img.shields.io/badge/RELEASE-v2.0.0-8b5cf6?style=flat-square&labelColor=18181b)](https://github.com/thestradboy/Bindr/releases/latest)
+[![Release](https://img.shields.io/badge/RELEASE-v3.0.0-8b5cf6?style=flat-square&labelColor=18181b)](https://github.com/thestradboy/Bindr/releases/latest)
 ![Status](https://img.shields.io/badge/STATUS-IN%20DEVELOPMENT-f59e0b?style=flat-square&labelColor=18181b)
 ![Engine](https://img.shields.io/badge/ENGINE-RUST%20%2B%20WIN32-7c3aed?style=flat-square&labelColor=18181b)
 ![Platform](https://img.shields.io/badge/PLATFORM-WINDOWS%2010%20%2F%2011-0ea5e9?style=flat-square&labelColor=18181b)
-![UI](https://img.shields.io/badge/UI-EGUI%20NATIVE-10b981?style=flat-square&labelColor=18181b)
+![UI](https://img.shields.io/badge/UI-ICED%20NATIVE-10b981?style=flat-square&labelColor=18181b)
 
 [Download](#download--install) • [Why Bindr](#why-bindr) • [Features](#features) • [60% Virtual Fn](#60-virtual-fn-layer) • [Language Swap](#zero-install-language-swap) • [Building](#building-from-source) • [Roadmap](#roadmap) • [FAQ](#faq)
 
@@ -17,7 +17,7 @@
 ---
 
 > [!IMPORTANT]
-> **v2.0.0 is now available in [Releases](https://github.com/thestradboy/Bindr/releases/latest)!** Now featuring persistent `%APPDATA%\Bindr\options.txt` settings, an animated brand logo intro, a Discord-style setup & `Fn`-key detector popup, separate `Fn` keyboard layouts, and a color-theory purple theme.
+> **v3.0.0 is now available in [Releases](https://github.com/thestradboy/Bindr/releases/latest)!** A ground-up UI rebuild on `iced 0.13`: left sidebar navigation, a click-to-assign Key Palette drawer with instant apply and 64-step Undo/Redo, drag-and-drop key swapping, a multi-step onboarding flow with live Minimal/Regular previews, and native Win32 system tray mode.
 
 ---
 
@@ -25,7 +25,7 @@
 
 Most modern keyboard utilities either ship a heavy browser runtime that burns hundreds of megabytes of RAM in the background, or lock remapping behind proprietary vendor software that only works with one brand of keyboard.
 
-**Bindr** takes the opposite approach. Powered by a pure-Rust Win32 low-level keyboard hook (`WH_KEYBOARD_LL`) and a lightweight native `egui` interface, it runs cleanly on both older, lower-spec laptops and modern gaming desktops—using minimal memory and staying responsive under load.
+**Bindr** takes the opposite approach. Powered by a pure-Rust Win32 low-level keyboard hook (`WH_KEYBOARD_LL`) and a lightweight native `iced` interface, it runs cleanly on both older, lower-spec laptops and modern gaming desktops—using minimal memory and staying responsive under load.
 
 Instead of relying on keyboard hardware firmware that Windows cannot see (like the physical `Fn` key) or forcing you to install and manage extra OS keyboard packs, Bindr handles layers, media controls, and direct Unicode language output cleanly in software.
 
@@ -37,10 +37,10 @@ Grab the latest build directly from the [GitHub Releases](https://github.com/the
 
 | Package | Format | Notes |
 | :--- | :--- | :--- |
-| **[Bindr-v2.0.0-windows-x64.zip](https://github.com/thestradboy/Bindr/releases/download/v2.0.0/Bindr-v2.0.0-windows-x64.zip)** | Portable `.zip` | Extract anywhere and run `Bindr.exe` (includes `README.md` & `bindr.ico`) |
-| **[Bindr.exe](https://github.com/thestradboy/Bindr/releases/download/v2.0.0/Bindr.exe)** | Standalone `.exe` | Single portable Windows x64 executable — no installer required |
+| **[Bindr-v3.0.0-windows-x64.zip](https://github.com/thestradboy/Bindr/releases/download/v3.0.0/Bindr-v3.0.0-windows-x64.zip)** | Portable `.zip` | Extract anywhere and run `Bindr.exe` (includes `README.md` & `bindr.ico`) |
+| **[Bindr.exe](https://github.com/thestradboy/Bindr/releases/download/v3.0.0/Bindr.exe)** | Standalone `.exe` | Single portable Windows x64 executable — no installer required |
 
-1. Download **Bindr-v2.0.0-windows-x64.zip** (or standalone **Bindr.exe**).
+1. Download **Bindr-v3.0.0-windows-x64.zip** (or standalone **Bindr.exe**).
 2. Extract the zip to a folder of your choice and launch **`Bindr.exe`**.
 3. Run the 3-second **`Fn` Key Compatibility Check** and choose **Minimalistic Mode** or **Rich Native Mode** in the setup popup. Your preferences persist across updates in `%APPDATA%\Bindr\options.txt`.
 
@@ -50,6 +50,14 @@ Grab the latest build directly from the [GitHub Releases](https://github.com/the
 ---
 
 ## Features
+
+- **Modern Native Interface (`iced 0.13`)**
+  - Left sidebar navigation for the workspace tabs, design mode switching, and quick actions.
+  - **Key Palette drawer**: click a key on the board, then click a target in the palette to assign it instantly—no separate apply step.
+  - **64-step Undo/Redo** history for every configuration change.
+  - **Drag-and-drop key swapping**: drag one keycap onto another to swap them directly on the board.
+  - **Multi-step onboarding** with live Minimal and Regular design previews, plus the `Fn` key check.
+  - **System tray mode**: hide Bindr to the native Win32 notification area and keep remaps running in the background.
 
 - **Any Keyboard Size & Layout**
   - Switch form factors on the fly from a dropdown: **60% (61 keys)**, **65% (68 keys)**, **75% (84 keys)**, **TKL / 80% (87 keys)**, **96% Compact (100 keys)**, and **Full-Size 100% (104/105 keys)**.
@@ -128,9 +136,12 @@ cargo build --release
 - [x] Gaming Safe auto-detection, on-demand elevation & panic kill-switch
 - [x] Packaged GitHub Releases (portable zip & standalone executable)
 - [x] Persistent `%APPDATA%\Bindr\options.txt` storage, Brand Logo intro, Discord-style setup modal with `Fn` key check & purple theme
-- [ ] System tray minimize-to-background mode & start-on-login toggle
+- [x] `iced 0.13` UI overhaul: sidebar navigation, Key Palette drawer with instant apply & 64-step Undo/Redo, drag-and-drop key swapping
+- [x] Multi-step onboarding with live Minimal/Regular design previews
+- [x] Native Win32 system tray mode
+- [ ] Start-on-login toggle
 - [ ] Per-app profile switching beyond Gaming Safe mode
-- [ ] Next-gen UI overhaul & installer package
+- [ ] Installer package
 
 ---
 

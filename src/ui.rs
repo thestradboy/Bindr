@@ -1,320 +1,575 @@
+//! Bindr desktop application built on `iced`.
+//!
+//! The window walks a first-time user through a three-step setup (welcome card,
+//! physical Fn key check, design choice) and then opens the workspace: a left
+//! navigation rail, the interactive visual keyboard, and four tool tabs (Remap,
+//! Media & Shortcuts, Language Swap, Safety & Settings). Every configuration
+//! change is recorded for undo/redo, pushed to the keyboard hook, and saved to
+//! `%APPDATA%\Bindr`.
+
 use crate::hook::{
     is_running_as_admin, relaunch_as_admin, trigger_media_action, HookRuntimeState,
 };
-use crate::languages::{builtin_language_packs, find_language_pack, lookup_language_output};
-use crate::layout::{
-    build_keyboard_layout_with_fn, selectable_vks, vk_friendly_name, KeyCapDef, VK_APPS,
-    VK_CAPITAL, VK_HARDWARE_FN, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN,
+use crate::keyboard_canvas::palette::*;
+use crate::keyboard_canvas::{
+    fn_trigger_vk, is_fn_key, key_overlay_summary, KeyboardCanvasEvent, KeyboardCanvasProgram,
+    MiniDesignPreviewProgram,
 };
+use crate::languages::{builtin_language_packs, LanguagePack};
+use crate::layout::*;
 use crate::models::{
-    default_fn_layer_binds, format_vk_short, BindrConfig, GameModeBehavior, HotkeyChord,
-    KeyboardLayoutKind, KeyboardSize, LayerView, MediaAction, RemapAction, ShortcutBinding,
-    UiMode,
+    default_fn_layer_binds, format_vk_short, BindrConfig, ConfigHistory, GameModeBehavior,
+    HotkeyChord, KeyboardLayoutKind, KeyboardSize, LayerView, MediaAction, RemapAction,
+    ShortcutBinding, UiMode,
 };
-use eframe::egui;
-use egui::{Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
+use crate::tray;
+use iced::alignment::Horizontal;
+use iced::font::Weight;
+use iced::widget::canvas::Canvas;
+use iced::widget::text::Shaping;
+use iced::widget::{
+    button, canvas, center, column, container, horizontal_space, image, mouse_area, pick_list,
+    row, scrollable, text, text_input, toggler, tooltip, vertical_space, Column, Container, Row, Space,
+    Text,
+};
+use iced::{
+    window, Alignment, Background, Border, Color, Element, Font, Length, Shadow, Size,
+    Subscription, Task, Theme, Vector,
+};
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// Cohesive purple color-theory palette shared by panels, keycaps, badges and the setup flow.
-mod palette {
-    use eframe::egui::Color32;
+type El<'a> = Element<'a, Message>;
 
-    // Deep violet surfaces
-    pub const PANEL_BG: Color32 = Color32::from_rgb(0x12, 0x0E, 0x1D);
-    pub const WINDOW_BG: Color32 = Color32::from_rgb(0x18, 0x12, 0x29);
-    pub const CARD_BG: Color32 = Color32::from_rgb(0x1A, 0x14, 0x29);
-    pub const SECTION_BG: Color32 = Color32::from_rgb(0x14, 0x0F, 0x22);
-    pub const INPUT_BG: Color32 = Color32::from_rgb(0x0D, 0x0A, 0x16);
-    pub const SUBTLE_LINE: Color32 = Color32::from_rgb(0x3A, 0x2E, 0x5C);
+const BOLD: Font = Font {
+    weight: Weight::Bold,
+    ..Font::DEFAULT
+};
+const SEMIBOLD: Font = Font {
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
 
-    // Keyboard case & keycaps
-    pub const CASE_BG: Color32 = Color32::from_rgb(0x1B, 0x15, 0x2C);
-    pub const CASE_BORDER: Color32 = Color32::from_rgb(0x4D, 0x3C, 0x7A);
-    pub const SKIRT: Color32 = Color32::from_rgb(0x22, 0x1A, 0x38);
-    pub const KEYCAP_FILL: Color32 = Color32::from_rgb(0x31, 0x26, 0x50);
-    pub const MOD_FILL: Color32 = Color32::from_rgb(0x27, 0x1E, 0x40);
-    pub const KEY_BORDER: Color32 = Color32::from_rgb(0x55, 0x42, 0x84);
-    pub const KEY_TOP_EDGE: Color32 = Color32::from_rgb(0x6B, 0x55, 0xA0);
-    pub const KEY_HOVER: Color32 = Color32::from_rgb(0xB9, 0xA8, 0xE8);
+const SIDEBAR_WIDTH: f32 = 235.0;
+const WORKSPACE_PADDING: f32 = 20.0;
+const FN_CHECK_WINDOW: Duration = Duration::from_secs(3);
+const RETURNING_WELCOME: Duration = Duration::from_millis(800);
+const TAGLINE: &str =
+    "High-Performance Keyboard Remapper • 60% Virtual Fn • Zero-Install Unicode";
 
-    // Amethyst primary accent
-    pub const AMETHYST: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
-    pub const LAVENDER: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-    pub const ROYAL: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
-    pub const LILAC: Color32 = Color32::from_rgb(0xC4, 0xB5, 0xFD);
+static APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon/bindr_icon_64x64.png");
+static BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/brand_logo/bindr_brand_logo_512x512.png");
 
-    // Complementary / split-complementary accents
-    pub const GOLD: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
-    pub const AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-    pub const EMERALD: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
-    pub const CORAL: Color32 = Color32::from_rgb(0xFB, 0x71, 0x85);
+/// Keys that can serve as a software Virtual Fn trigger, with their pill labels.
+const VIRTUAL_FN_TRIGGERS: [(u16, &str); 4] = [
+    (VK_CAPITAL, "CapsLock"),
+    (VK_RMENU, "Right Alt"),
+    (VK_APPS, "Menu"),
+    (VK_RCONTROL, "Right Ctrl"),
+];
 
-    // Text
-    pub const CREAM: Color32 = Color32::from_rgb(0xFA, 0xF5, 0xEE);
-    pub const TEXT_BODY: Color32 = Color32::from_rgb(0xE6, 0xDF, 0xF5);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xB8, 0xAE, 0xD0);
+// ---------------------------------------------------------------------------
+// Screen, tab and helper enums
+// ---------------------------------------------------------------------------
+
+/// Where the window is in the setup flow; `Workspace` is the main editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingStep {
+    /// First launch: logo, tagline and "Get Started".
+    WelcomeCard,
+    /// Physical Fn key detection, or CapsLock Virtual Fn fallback.
+    FnKeyCheck,
+    /// Minimal vs Regular design cards with live previews.
+    DesignChoice,
+    /// Brief brand splash for returning users.
+    ReturningWelcome,
+    Workspace,
 }
 
-use palette::*;
-
-/// Length of the startup brand splash, in seconds.
-const INTRO_SPLASH_SECS: f32 = 1.6;
-/// Window during which the physical Fn compatibility check listens for a key, in seconds.
-const FN_CHECK_SECS: f32 = 3.0;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceTab {
-    KeyInspector,
+pub enum WorkspaceTab {
+    Remap,
     Shortcuts,
     Languages,
     Safety,
 }
 
+impl WorkspaceTab {
+    const ALL: [Self; 4] = [Self::Remap, Self::Shortcuts, Self::Languages, Self::Safety];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Remap => "Remap",
+            Self::Shortcuts => "Media & Shortcuts",
+            Self::Languages => "Language Swap",
+            Self::Safety => "Safety & Settings",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Remap => "⌨",
+            Self::Shortcuts => "♫",
+            Self::Languages => "あ",
+            Self::Safety => "⛨",
+        }
+    }
+}
+
+/// Category tabs of the click-to-assign key palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActionKindChoice {
-    DefaultUnmapped,
-    RemapKey,
+pub enum PaletteCategory {
     Media,
-    Chord,
-    UnicodeText,
-    ToggleLanguageSwap,
-    CycleLanguage,
-    Disabled,
+    Navigation,
+    FunctionKeys,
+    Modifiers,
+    Alphas,
+    Chords,
 }
 
+impl PaletteCategory {
+    const ALL: [Self; 6] = [
+        Self::Media,
+        Self::Navigation,
+        Self::FunctionKeys,
+        Self::Modifiers,
+        Self::Alphas,
+        Self::Chords,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Media => "Media & Spotify",
+            Self::Navigation => "Arrows & Nav",
+            Self::FunctionKeys => "F-Keys",
+            Self::Modifiers => "Modifiers & Core",
+            Self::Alphas => "Alphas & Symbols",
+            Self::Chords => "Chords / Text / Disable",
+        }
+    }
+}
+
+/// What a recorded hotkey chord will be assigned to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HotkeyCaptureTarget {
-    None,
-    LangToggle,
-    LangCycle,
+pub enum HotkeyTarget {
     NewShortcut,
+    LanguageToggle,
+    LanguageCycle,
 }
 
-struct ActionDraft {
-    kind: ActionKindChoice,
-    target_vk: u16,
-    media: MediaAction,
-    chord_ctrl: bool,
-    chord_alt: bool,
-    chord_shift: bool,
-    chord_win: bool,
-    chord_vk: u16,
-    text: String,
+/// Modifier toggles of the custom chord builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordModifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Win,
 }
 
-impl ActionDraft {
-    fn from_action(action: Option<&RemapAction>) -> Self {
-        match action {
-            None => Self {
-                kind: ActionKindChoice::DefaultUnmapped,
-                target_vk: 0x1B,
-                media: MediaAction::PlayPause,
-                chord_ctrl: true,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: b'C' as u16,
-                text: String::new(),
-            },
-            Some(RemapAction::Key(vk)) => Self {
-                kind: ActionKindChoice::RemapKey,
-                target_vk: *vk,
-                media: MediaAction::PlayPause,
-                chord_ctrl: true,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: *vk,
-                text: String::new(),
-            },
-            Some(RemapAction::Media(m)) => Self {
-                kind: ActionKindChoice::Media,
-                target_vk: m.vk_code(),
-                media: *m,
-                chord_ctrl: false,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: 0x1B,
-                text: String::new(),
-            },
-            Some(RemapAction::Chord {
-                ctrl,
-                alt,
-                shift,
-                win,
-                key,
-            }) => Self {
-                kind: ActionKindChoice::Chord,
-                target_vk: *key,
-                media: MediaAction::PlayPause,
-                chord_ctrl: *ctrl,
-                chord_alt: *alt,
-                chord_shift: *shift,
-                chord_win: *win,
-                chord_vk: *key,
-                text: String::new(),
-            },
-            Some(RemapAction::Text(s)) => Self {
-                kind: ActionKindChoice::UnicodeText,
-                target_vk: 0x1B,
-                media: MediaAction::PlayPause,
-                chord_ctrl: false,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: 0x1B,
-                text: s.clone(),
-            },
-            Some(RemapAction::ToggleLanguageSwap) => Self {
-                kind: ActionKindChoice::ToggleLanguageSwap,
-                target_vk: 0x1B,
-                media: MediaAction::PlayPause,
-                chord_ctrl: false,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: 0x1B,
-                text: String::new(),
-            },
-            Some(RemapAction::CycleLanguage) => Self {
-                kind: ActionKindChoice::CycleLanguage,
-                target_vk: 0x1B,
-                media: MediaAction::PlayPause,
-                chord_ctrl: false,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: 0x1B,
-                text: String::new(),
-            },
-            Some(RemapAction::Disabled) => Self {
-                kind: ActionKindChoice::Disabled,
-                target_vk: 0x1B,
-                media: MediaAction::PlayPause,
-                chord_ctrl: false,
-                chord_alt: false,
-                chord_shift: false,
-                chord_win: false,
-                chord_vk: 0x1B,
-                text: String::new(),
-            },
-        }
+/// Result of the Fn key check shown on the setup card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FnCheckOutcome {
+    /// A non-typing key arrived during the check and now drives the Fn layer.
+    Detected(u16),
+    /// No Fn key reached Windows (`timed_out`) or the user said it is hidden.
+    Hidden { timed_out: bool },
+}
+
+/// Bindable key offered in the chord builder's picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyChoice {
+    vk: u16,
+    label: &'static str,
+}
+
+impl fmt::Display for KeyChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label)
     }
+}
 
-    fn to_action(&self) -> Option<RemapAction> {
-        match self.kind {
-            ActionKindChoice::DefaultUnmapped => None,
-            ActionKindChoice::RemapKey => Some(RemapAction::Key(self.target_vk)),
-            ActionKindChoice::Media => Some(RemapAction::Media(self.media)),
-            ActionKindChoice::Chord => Some(RemapAction::Chord {
-                ctrl: self.chord_ctrl,
-                alt: self.chord_alt,
-                shift: self.chord_shift,
-                win: self.chord_win,
-                key: self.chord_vk,
-            }),
-            ActionKindChoice::UnicodeText => Some(RemapAction::Text(self.text.clone())),
-            ActionKindChoice::ToggleLanguageSwap => Some(RemapAction::ToggleLanguageSwap),
-            ActionKindChoice::CycleLanguage => Some(RemapAction::CycleLanguage),
-            ActionKindChoice::Disabled => Some(RemapAction::Disabled),
+#[derive(Debug, Clone, Default)]
+struct ChordDraft {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    key: Option<KeyChoice>,
+}
+
+/// Keys a person types with every day. The Fn key check ignores them so a
+/// stray letter, digit, Space or CapsLock press is never adopted as Fn.
+pub fn is_regular_typing_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_BACK
+            | VK_TAB
+            | VK_RETURN
+            | VK_CAPITAL
+            | VK_ESCAPE
+            | VK_SPACE
+            | 0x10..=0x12 // generic Shift / Ctrl / Alt
+            | VK_PRIOR..=VK_DOWN
+            | VK_INSERT
+            | VK_DELETE
+            | VK_0..=VK_9
+            | VK_A..=VK_Z
+            | VK_LWIN
+            | VK_RWIN
+            | VK_NUMPAD0..=VK_DIVIDE
+            | VK_LSHIFT..=VK_RMENU
+            | VK_OEM_1..=VK_OEM_3
+            | VK_OEM_4..=VK_OEM_7
+            | VK_OEM_102
+    )
+}
+
+fn trigger_name(vk: u16) -> String {
+    VIRTUAL_FN_TRIGGERS
+        .iter()
+        .find(|(trigger, _)| *trigger == vk)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| match vk {
+            VK_HARDWARE_FN => "Fn".to_string(),
+            other => format_vk_short(other),
+        })
+}
+
+fn layer_name(layer: LayerView) -> &'static str {
+    match layer {
+        LayerView::FnCapsLock => "Fn Layer",
+        LayerView::Base | LayerView::LanguagePreview => "Base Layer",
+    }
+}
+
+fn game_mode_description(mode: GameModeBehavior) -> &'static str {
+    match mode {
+        GameModeBehavior::Normal => {
+            "Every remap, the Fn layer, shortcuts and Language Swap run normally."
+        }
+        GameModeBehavior::GamingSafe => {
+            "Base remaps and Language Swap step aside so WASD and chat stay untouched; media shortcuts and the Fn layer keep working."
+        }
+        GameModeBehavior::FullPause => {
+            "Bindr stops intercepting input entirely. Safest choice for kernel-level anti-cheat."
         }
     }
 }
+
+fn media_tile_label(media: MediaAction) -> &'static str {
+    match media {
+        MediaAction::PlayPause => "Play / Pause",
+        MediaAction::NextTrack => "Next Track >>",
+        MediaAction::PrevTrack => "<< Prev Track",
+        MediaAction::Stop => "Stop",
+        MediaAction::VolumeUp => "Volume Up +",
+        MediaAction::VolumeDown => "Volume Down -",
+        MediaAction::VolumeMute => "Volume Mute",
+    }
+}
+
+fn key_tiles(keys: &[(u16, &str)]) -> Vec<(String, RemapAction, Color)> {
+    keys.iter()
+        .map(|(vk, label)| ((*label).to_string(), RemapAction::Key(*vk), LAVENDER))
+        .collect()
+}
+
+fn chord(ctrl: bool, alt: bool, shift: bool, win: bool, key: u16) -> RemapAction {
+    RemapAction::Chord {
+        ctrl,
+        alt,
+        shift,
+        win,
+        key,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Tick,
+    WindowResized(Size),
+
+    // Setup flow
+    GetStarted,
+    StartFnCheck,
+    FnHiddenUseCapsLock,
+    SetFnTrigger(u16),
+    ShowHardwareFnKey(bool),
+    ContinueToDesign,
+    BackToFnCheck,
+    CancelSetup,
+    ChooseDesign(UiMode),
+    EnterWorkspace,
+
+    // Sidebar
+    OpenSetup,
+    SetUiMode(UiMode),
+    SelectTab(WorkspaceTab),
+    MinimizeToTray,
+    SetLanguageSwap(bool),
+    TogglePause,
+    ClearPanic,
+
+    // Header and keyboard
+    SizeChanged(KeyboardSize),
+    LayoutChanged(KeyboardLayoutKind),
+    SetLayerView(LayerView),
+    DetectPhysicalKey,
+    Undo,
+    Redo,
+    CanvasEvent(KeyboardCanvasEvent),
+
+    // Remap tab
+    ResetSelectedKey,
+    SetFnEnabled(bool),
+    SetTapAction(RemapAction),
+    ApplySurvivalPreset,
+    SelectPaletteCategory(PaletteCategory),
+    AssignAction(RemapAction),
+    ToggleChordModifier(ChordModifier),
+    ChordKeyPicked(KeyChoice),
+    AssignCustomChord,
+    TextMacroChanged(String),
+    AssignTextMacro,
+
+    // Media & Shortcuts tab
+    TestMedia(MediaAction),
+    ShortcutToggled(usize, bool),
+    RemoveShortcut(usize),
+    NewShortcutNameChanged(String),
+    NewShortcutMediaPicked(MediaAction),
+    RecordHotkey(HotkeyTarget),
+    AddShortcut,
+
+    // Language Swap tab
+    LanguageCycleToggled(String, bool),
+    ActivateLanguage(String),
+    TypingTestChanged(String),
+    LanguageOverrideChanged(u16, String),
+
+    // Safety & Settings tab
+    SetGameMode(GameModeBehavior),
+    AutoDetectGamesToggled(bool),
+    NewGameExeChanged(String),
+    AddGameExe,
+    RemoveGameExe(String),
+    RelaunchAsAdmin,
+    MinimizeToTrayToggled(bool),
+}
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
 
 pub struct BindrApp {
     config: BindrConfig,
     runtime: Arc<HookRuntimeState>,
+    history: ConfigHistory,
+    theme: Theme,
+    logo: image::Handle,
+    app_icon: image::Handle,
+    packs: Vec<LanguagePack>,
+    key_choices: Vec<KeyChoice>,
     is_admin: bool,
-    active_tab: WorkspaceTab,
+
+    step: OnboardingStep,
+    /// Setup was reopened from the workspace sidebar (shows Cancel, records undo).
+    setup_from_workspace: bool,
+    returning_started_at: Option<Instant>,
+    fn_check_started_at: Option<Instant>,
+    fn_check_outcome: Option<FnCheckOutcome>,
+    /// Last regular typing key ignored by the running Fn check.
+    fn_check_rejected: Option<u16>,
+
+    tab: WorkspaceTab,
     layer_view: LayerView,
     selected_vk: u16,
-    draft: ActionDraft,
-    capture_target: HotkeyCaptureTarget,
+    hovered_vk: Option<u16>,
+    palette_category: PaletteCategory,
+    chord_draft: ChordDraft,
+    text_macro: String,
     new_shortcut_name: String,
-    new_shortcut_trigger: HotkeyChord,
+    new_shortcut_trigger: Option<HotkeyChord>,
     new_shortcut_media: MediaAction,
-    new_game_exe_input: String,
-    lang_test_buffer: String,
-    status_message: Option<String>,
-    brand_logo_tex: Option<egui::TextureHandle>,
-    show_intro_splash: bool,
-    intro_started_at: Instant,
-    show_setup_modal: bool,
-    fn_check_started_at: Option<Instant>,
-    fn_check_feedback: Option<String>,
+    recording: Option<HotkeyTarget>,
+    detect_pending: bool,
+    typing_test: String,
+    new_game_exe: String,
+    /// Language override field being typed into, so one burst of typing is one undo step.
+    last_override_edit: Option<(String, u16)>,
+
+    held_keys: HashSet<u16>,
+    fn_held: bool,
+    last_revision: u64,
+    window_size: Size,
+    status: String,
 }
 
 impl BindrApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        config: BindrConfig,
-        runtime: Arc<HookRuntimeState>,
-    ) -> Self {
-        runtime.set_ui_context(cc.egui_ctx.clone());
-        apply_ui_visuals(&cc.egui_ctx, config.ui_mode);
-
-        let selected_vk = VK_CAPITAL;
-        let draft = ActionDraft::from_action(config.base_remaps.get(&selected_vk));
-        let show_setup_modal = !config.has_completed_setup;
-
-        let brand_logo_tex = eframe::icon_data::from_png_bytes(include_bytes!(
-            "../assets/brand_logo/bindr_brand_logo_512x512.png"
-        ))
-        .ok()
-        .map(|icon| {
-            let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                [icon.width as usize, icon.height as usize],
-                &icon.rgba,
-            );
-            cc.egui_ctx
-                .load_texture("bindr_brand_logo", color_img, egui::TextureOptions::LINEAR)
-        });
+    pub fn new(config: BindrConfig, runtime: Arc<HookRuntimeState>) -> Self {
+        let returning = config.has_completed_setup;
+        let theme = Theme::custom(
+            "Bindr Amethyst".to_string(),
+            iced::theme::Palette {
+                background: WINDOW_BG,
+                text: TEXT_BODY,
+                primary: AMETHYST,
+                success: EMERALD,
+                danger: CORAL,
+            },
+        );
+        let key_choices = selectable_vks()
+            .into_iter()
+            .map(|(vk, label)| KeyChoice { vk, label })
+            .collect();
+        let status = if returning {
+            format!("Welcome back. {} mode is ready.", config.ui_mode.short_label())
+        } else {
+            "Welcome to Bindr.".to_string()
+        };
 
         Self {
             config,
             runtime,
+            history: ConfigHistory::default(),
+            theme,
+            logo: image::Handle::from_bytes(BRAND_LOGO_PNG),
+            app_icon: image::Handle::from_bytes(APP_ICON_PNG),
+            packs: builtin_language_packs(),
+            key_choices,
             is_admin: is_running_as_admin(),
-            active_tab: WorkspaceTab::KeyInspector,
-            layer_view: LayerView::Base,
-            selected_vk,
-            draft,
-            capture_target: HotkeyCaptureTarget::None,
-            new_shortcut_name: "Media Quick Action".to_string(),
-            new_shortcut_trigger: HotkeyChord::new(true, false, true, false, 0x26),
-            new_shortcut_media: MediaAction::PlayPause,
-            new_game_exe_input: String::new(),
-            lang_test_buffer: String::from(
-                "Type here! Press your Language Toggle hotkey (default Ctrl+Shift+L) to test Bangla (বাংলা) or other languages.",
-            ),
-            status_message: None,
-            brand_logo_tex,
-            show_intro_splash: true,
-            intro_started_at: Instant::now(),
-            show_setup_modal,
+            step: if returning {
+                OnboardingStep::ReturningWelcome
+            } else {
+                OnboardingStep::WelcomeCard
+            },
+            setup_from_workspace: false,
+            returning_started_at: returning.then(Instant::now),
             fn_check_started_at: None,
-            fn_check_feedback: None,
+            fn_check_outcome: None,
+            fn_check_rejected: None,
+            tab: WorkspaceTab::Remap,
+            layer_view: LayerView::Base,
+            selected_vk: VK_CAPITAL,
+            hovered_vk: None,
+            palette_category: PaletteCategory::Media,
+            chord_draft: ChordDraft::default(),
+            text_macro: String::new(),
+            new_shortcut_name: String::new(),
+            new_shortcut_trigger: None,
+            new_shortcut_media: MediaAction::NextTrack,
+            recording: None,
+            detect_pending: false,
+            typing_test: String::new(),
+            new_game_exe: String::new(),
+            last_override_edit: None,
+            held_keys: HashSet::new(),
+            fn_held: false,
+            last_revision: 0,
+            window_size: Size::new(1240.0, 800.0),
+            status,
         }
     }
 
-    /// Effective Virtual Fn trigger key (falls back to CapsLock when unset).
-    fn fn_trigger_vk(&self) -> u16 {
-        match self.config.capslock_fn.trigger_vk {
-            0 => VK_CAPITAL,
-            vk => vk,
+    pub fn theme(&self) -> Theme {
+        self.theme.clone()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let hidden = self.runtime.window_hidden_to_tray.load(Ordering::Relaxed);
+        let busy = !hidden
+            && (self.step == OnboardingStep::ReturningWelcome
+                || self.fn_check_started_at.is_some()
+                || self.detect_pending
+                || self.recording.is_some());
+        let interval = if hidden {
+            Duration::from_millis(250)
+        } else if busy {
+            Duration::from_millis(40)
+        } else if self.step == OnboardingStep::Workspace
+            && self.config.ui_mode == UiMode::RichNative
+        {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(120)
+        };
+        Subscription::batch([
+            iced::time::every(interval).map(|_| Message::Tick),
+            window::resize_events().map(|(_, size)| Message::WindowResized(size)),
+        ])
+    }
+
+    // -----------------------------------------------------------------------
+    // Configuration plumbing
+    // -----------------------------------------------------------------------
+
+    /// Snapshots the configuration for undo before an edit. Edits made during
+    /// first-time setup are not undoable; setup reopened from the workspace is.
+    fn record(&mut self) {
+        if self.step == OnboardingStep::Workspace || self.setup_from_workspace {
+            self.history.record_before_change(&self.config);
         }
+        self.last_override_edit = None;
+    }
+
+    /// Pushes the configuration to the hook and writes both settings files.
+    fn commit(&mut self) {
+        self.runtime.sync_config(self.config.clone());
+        if let Err(err) = self.config.save() {
+            self.status = format!("Could not save settings: {err}");
+        }
+    }
+
+    /// Layer that palette assignments and resets apply to.
+    fn edit_layer(&self) -> LayerView {
+        match self.layer_view {
+            LayerView::FnCapsLock => LayerView::FnCapsLock,
+            LayerView::Base | LayerView::LanguagePreview => LayerView::Base,
+        }
+    }
+
+    fn current_binding(&self) -> Option<&RemapAction> {
+        match self.edit_layer() {
+            LayerView::FnCapsLock => self.config.capslock_fn.layer_binds.get(&self.selected_vk),
+            _ => self.config.base_remaps.get(&self.selected_vk),
+        }
+    }
+
+    fn key_name(&self, vk: u16) -> String {
+        vk_friendly_name(vk, self.config.keyboard_layout)
+    }
+
+    fn fn_layer_label(&self) -> String {
+        format!("Fn Layer (Hold {})", trigger_name(fn_trigger_vk(&self.config)))
+    }
+
+    fn active_pack(&self) -> Option<&LanguagePack> {
+        self.packs
+            .iter()
+            .find(|pack| pack.id == self.config.active_language_id)
+    }
+
+    fn cancel_fn_check(&mut self) {
+        self.runtime.fn_test_mode.store(false, Ordering::Relaxed);
+        self.fn_check_started_at = None;
     }
 
     /// Updates the Virtual Fn trigger and keeps a default quick-tap binding in sync
     /// so switching away from CapsLock won't accidentally toggle CapsLock on quick taps.
     fn set_fn_trigger(&mut self, new_trigger: u16) {
-        let prev_trigger = self.fn_trigger_vk();
+        let prev_trigger = fn_trigger_vk(&self.config);
         self.config.capslock_fn.trigger_vk = new_trigger;
-        if self.config.capslock_fn.tap_action == RemapAction::Key(prev_trigger) {
+        if self.config.capslock_fn.tap_action == RemapAction::Key(prev_trigger)
+            || (new_trigger == VK_HARDWARE_FN
+                && self.config.capslock_fn.tap_action == RemapAction::Key(VK_CAPITAL))
+        {
             self.config.capslock_fn.tap_action = if new_trigger == VK_HARDWARE_FN {
                 RemapAction::Disabled
             } else {
@@ -323,1834 +578,2651 @@ impl BindrApp {
         }
     }
 
-    fn start_fn_check(&mut self) {
-        self.fn_check_started_at = Some(Instant::now());
-        self.fn_check_feedback = None;
-        self.runtime.detected_fn_vk.store(0, Ordering::Relaxed);
-        self.runtime.fn_test_mode.store(true, Ordering::Relaxed);
+    fn adopt_hardware_fn(&mut self, vk: u16) {
+        self.record();
+        self.config.capslock_fn.has_hardware_fn = true;
+        self.set_fn_trigger(vk);
+        self.config.capslock_fn.enabled = true;
+        self.commit();
+        self.fn_check_outcome = Some(FnCheckOutcome::Detected(vk));
     }
 
-    /// Advances a running Fn compatibility check: applies a detected signal or times out.
-    fn poll_fn_check(&mut self, ctx: &egui::Context) {
+    fn apply_hidden_fn(&mut self, timed_out: bool) {
+        self.record();
+        self.config.capslock_fn.has_hardware_fn = false;
+        let next_trigger = if VIRTUAL_FN_TRIGGERS
+            .iter()
+            .any(|(vk, _)| *vk == self.config.capslock_fn.trigger_vk)
+        {
+            self.config.capslock_fn.trigger_vk
+        } else {
+            VK_CAPITAL
+        };
+        self.set_fn_trigger(next_trigger);
+        self.config.capslock_fn.enabled = true;
+        self.commit();
+        self.fn_check_outcome = Some(FnCheckOutcome::Hidden { timed_out });
+    }
+
+    // -----------------------------------------------------------------------
+    // Live polling (driven by the tick subscription)
+    // -----------------------------------------------------------------------
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+
+        if self
+            .runtime
+            .tray_restore_requested
+            .swap(false, Ordering::Relaxed)
+        {
+            self.status = "Welcome back. Bindr was restored from the system tray.".to_string();
+        }
+
+        if self.runtime.window_hidden_to_tray.load(Ordering::Relaxed) {
+            return;
+        }
+
+        if self.step == OnboardingStep::ReturningWelcome
+            && self
+                .returning_started_at
+                .is_none_or(|start| now.duration_since(start) >= RETURNING_WELCOME)
+        {
+            self.enter_workspace();
+        }
+
+        self.poll_fn_check(now);
+        self.poll_key_detection();
+        self.poll_hotkey_recording();
+
+        let revision = self.runtime.ui_revision();
+        if revision != self.last_revision {
+            self.last_revision = revision;
+            self.refresh_live_state();
+        }
+    }
+
+    fn poll_fn_check(&mut self, now: Instant) {
         let Some(started) = self.fn_check_started_at else {
             return;
         };
         let vk = self.runtime.detected_fn_vk.swap(0, Ordering::Relaxed);
         if vk != 0 {
-            self.finish_fn_check(ctx, Some(vk));
-        } else if started.elapsed().as_secs_f32() >= FN_CHECK_SECS {
-            self.finish_fn_check(ctx, None);
-        } else {
-            ctx.request_repaint();
-        }
-    }
-
-    /// Stores the Fn check result. `None` means no hardware Fn signal reached Windows.
-    fn finish_fn_check(&mut self, ctx: &egui::Context, detected: Option<u16>) {
-        self.runtime.fn_test_mode.store(false, Ordering::Relaxed);
-        self.fn_check_started_at = None;
-
-        let feedback = match detected {
-            Some(vk) if !is_regular_typing_key(vk) => {
-                self.config.capslock_fn.has_hardware_fn = true;
-                self.set_fn_trigger(vk);
-                "Detected physical Fn signal! Fn key added to your on-screen layout.".to_string()
+            if is_regular_typing_key(vk) {
+                // Keep listening: only a real Fn key may end the check early.
+                self.fn_check_rejected = Some(vk);
+                self.runtime.fn_test_mode.store(true, Ordering::Relaxed);
+            } else {
+                self.cancel_fn_check();
+                self.adopt_hardware_fn(vk);
+                return;
             }
-            other => {
-                self.config.capslock_fn.has_hardware_fn = false;
-                self.set_fn_trigger(VK_CAPITAL);
-                match other {
-                    Some(vk) => format!(
-                        "{} is a regular key, not an Fn signal — using CapsLock Virtual Fn (Fn key hidden from layout).",
-                        vk_friendly_name(vk, self.config.keyboard_layout)
-                    ),
-                    None => "Fn hidden by hardware — using CapsLock Virtual Fn (Fn key hidden from layout).".to_string(),
-                }
-            }
-        };
-        self.config.has_checked_fn = true;
-        self.status_message = Some(feedback.clone());
-        self.fn_check_feedback = Some(feedback);
-        self.commit_config(ctx);
-    }
-
-    fn complete_setup(&mut self, ctx: &egui::Context) {
-        if self.fn_check_started_at.take().is_some() {
-            self.runtime.fn_test_mode.store(false, Ordering::Relaxed);
         }
-        self.config.has_completed_setup = true;
-        self.show_setup_modal = false;
-        self.status_message = Some(format!(
-            "Setup saved. Settings live in {}",
-            BindrConfig::options_txt_path().display()
-        ));
-        self.commit_config(ctx);
-    }
-
-    /// Hardware-Fn visibility checkbox plus the Virtual Fn trigger selector.
-    fn draw_fn_trigger_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, id_salt: &str) {
-        let mut changed = ui
-            .checkbox(
-                &mut self.config.capslock_fn.has_hardware_fn,
-                "Show Fn key on visual keyboard layout",
-            )
-            .changed();
-
-        let current = self.fn_trigger_vk();
-        let hardware_vk = if matches!(current, VK_CAPITAL | VK_RMENU | VK_APPS | VK_RCONTROL) {
-            VK_HARDWARE_FN
-        } else {
-            current
-        };
-        ui.horizontal(|ui| {
-            ui.label("Virtual Fn trigger:");
-            egui::ComboBox::from_id_salt(id_salt)
-                .selected_text(fn_trigger_label(current))
-                .show_ui(ui, |ui| {
-                    for vk in [VK_CAPITAL, VK_RMENU, VK_APPS, VK_RCONTROL, hardware_vk] {
-                        if ui
-                            .selectable_label(current == vk, fn_trigger_label(vk))
-                            .clicked()
-                            && current != vk
-                        {
-                            self.set_fn_trigger(vk);
-                            if vk == hardware_vk {
-                                self.config.capslock_fn.has_hardware_fn = true;
-                            }
-                            changed = true;
-                        }
-                    }
-                });
-        });
-
-        if changed {
-            self.config.has_checked_fn = true;
-            self.commit_config(ctx);
+        if now.duration_since(started) >= FN_CHECK_WINDOW {
+            self.cancel_fn_check();
+            self.apply_hidden_fn(true);
         }
     }
 
-    fn draw_intro_splash(&mut self, ctx: &egui::Context) {
-        let elapsed = self.intro_started_at.elapsed().as_secs_f32();
-        let skipped = ctx.input(|i| {
-            i.pointer.any_click()
-                || i.key_pressed(egui::Key::Enter)
-                || i.key_pressed(egui::Key::Space)
-                || i.key_pressed(egui::Key::Escape)
-        });
-        if skipped || elapsed >= INTRO_SPLASH_SECS {
-            self.show_intro_splash = false;
-            ctx.request_repaint();
+    fn poll_key_detection(&mut self) {
+        if !self.detect_pending || self.runtime.detect_next_key_mode.load(Ordering::Relaxed) {
             return;
         }
-        ctx.request_repaint();
-
-        let fade = (elapsed / 0.35).clamp(0.0, 1.0);
-        let progress = (elapsed / INTRO_SPLASH_SECS).clamp(0.0, 1.0);
-        let logo_id = self.brand_logo_tex.as_ref().map(|t| t.id());
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(PANEL_BG))
-            .show(ctx, |ui| {
-                let painter = ui.painter();
-                let center = ui.max_rect().center();
-                let logo_rect =
-                    Rect::from_center_size(Pos2::new(center.x, center.y - 80.0), Vec2::splat(220.0));
-
-                painter.circle_filled(
-                    logo_rect.center(),
-                    150.0,
-                    Color32::from_rgba_unmultiplied(0x8B, 0x5C, 0xF6, (26.0 * fade) as u8),
-                );
-                if let Some(id) = logo_id {
-                    painter.image(
-                        id,
-                        logo_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE.gamma_multiply(fade),
-                    );
-                }
-                painter.text(
-                    Pos2::new(center.x, logo_rect.max.y + 14.0),
-                    egui::Align2::CENTER_TOP,
-                    "BINDR",
-                    FontId::proportional(34.0),
-                    CREAM.gamma_multiply(fade),
-                );
-                painter.text(
-                    Pos2::new(center.x, logo_rect.max.y + 58.0),
-                    egui::Align2::CENTER_TOP,
-                    "Remap any key • 60% Virtual Fn • Instant Unicode",
-                    FontId::proportional(15.0),
-                    TEXT_MUTED.gamma_multiply(fade),
-                );
-
-                // Amethyst-to-gold progress bar
-                let track = Rect::from_center_size(
-                    Pos2::new(center.x, logo_rect.max.y + 102.0),
-                    Vec2::new(260.0, 6.0),
-                );
-                painter.rect_filled(track, Rounding::same(3.0), SKIRT);
-                let fill = Rect::from_min_size(
-                    track.min,
-                    Vec2::new(track.width() * progress, track.height()),
-                );
-                let end_color = lerp_color(AMETHYST, GOLD, progress);
-                let mut mesh = egui::Mesh::default();
-                mesh.colored_vertex(fill.left_top(), AMETHYST);
-                mesh.colored_vertex(fill.right_top(), end_color);
-                mesh.colored_vertex(fill.right_bottom(), end_color);
-                mesh.colored_vertex(fill.left_bottom(), AMETHYST);
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(0, 2, 3);
-                painter.add(egui::Shape::mesh(mesh));
-            });
-    }
-
-    fn draw_setup_modal(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        // Dim everything behind the card (panels sit below this layer, windows above it).
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::PanelResizeLine,
-            egui::Id::new("bindr_setup_backdrop"),
-        ))
-        .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(185));
-
-        let logo_id = self.brand_logo_tex.as_ref().map(|t| t.id());
-        let body_max_h = (screen.height() - 80.0).max(240.0);
-
-        egui::Window::new("bindr_discord_setup_modal")
-            .title_bar(false)
-            .resizable(false)
-            .collapsible(false)
-            .movable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .min_width(490.0)
-            .max_width(490.0)
-            .frame(
-                egui::Frame::window(&ctx.style())
-                    .fill(CARD_BG)
-                    .stroke(Stroke::new(1.5_f32, AMETHYST))
-                    .rounding(12.0)
-                    .inner_margin(egui::Margin::same(20.0)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("setup_modal_scroll")
-                    .max_height(body_max_h)
-                    .show(ui, |ui| self.draw_setup_modal_body(ui, ctx, logo_id));
-            });
-    }
-
-    fn draw_setup_modal_body(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        logo_id: Option<egui::TextureId>,
-    ) {
-        ui.set_width(490.0);
-
-        // Header
-        ui.vertical_centered(|ui| {
-            if let Some(id) = logo_id {
-                ui.add(egui::Image::new((id, Vec2::splat(96.0))));
-            }
-            ui.add_space(6.0);
-            draw_pill(ui, "WELCOME TO BINDR", LAVENDER);
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Choose Your Layout & UI Design")
-                    .heading()
-                    .strong()
-                    .color(CREAM),
-            );
-        });
-        ui.add_space(12.0);
-
-        // Section 1: physical Fn key check
-        section_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("1 · Physical Fn Key Check").strong().color(CREAM));
-            ui.label(
-                egui::RichText::new(
-                    "Some keyboards hide Fn from Windows, while others expose it. Checking sets the right layout on screen.",
-                )
-                .small()
-                .color(TEXT_MUTED),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(started) = self.fn_check_started_at {
-                    let remaining = (FN_CHECK_SECS - started.elapsed().as_secs_f32()).max(0.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Press your physical Fn key now... ({remaining:.1}s)"
-                        ))
-                        .strong()
-                        .color(GOLD),
-                    );
-                } else if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("Test My Physical Fn Key (3s Check)")
-                                .strong()
-                                .color(CREAM),
-                        )
-                        .fill(ROYAL),
-                    )
-                    .clicked()
-                {
-                    self.start_fn_check();
-                }
-                if ui.button("No Fn Signal / Use CapsLock").clicked() {
-                    self.finish_fn_check(ctx, None);
-                }
-            });
-            if let Some(msg) = &self.fn_check_feedback {
-                let col = if self.config.capslock_fn.has_hardware_fn {
-                    EMERALD
-                } else {
-                    GOLD
-                };
-                ui.label(egui::RichText::new(msg).small().color(col));
-            }
-            ui.add_space(6.0);
-            self.draw_fn_trigger_controls(ui, ctx, "setup_fn_trigger_combo");
-        });
-        ui.add_space(10.0);
-
-        // Section 2: UI design choice
-        section_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new("2 · UI Design").strong().color(CREAM));
-            ui.add_space(6.0);
-            let current = self.config.ui_mode;
-            let mut picked: Option<UiMode> = None;
-            ui.columns(2, |cols| {
-                if design_card(
-                    &mut cols[0],
-                    "Minimalistic",
-                    "Flat 2D schematic • Zero extra repaints • Best for older/low-spec PCs",
-                    current == UiMode::Minimalistic,
-                ) {
-                    picked = Some(UiMode::Minimalistic);
-                }
-                if design_card(
-                    &mut cols[1],
-                    "Rich Native",
-                    "3D Amethyst keycaps • Dual legends • Live keypress glow",
-                    current == UiMode::RichNative,
-                ) {
-                    picked = Some(UiMode::RichNative);
-                }
-            });
-            if let Some(mode) = picked.filter(|m| *m != current) {
-                self.config.ui_mode = mode;
-                self.commit_config(ctx);
-            }
-        });
-        ui.add_space(14.0);
-
-        // Action footer
-        let cta = egui::Button::new(
-            egui::RichText::new("Save & Enter Bindr")
-                .strong()
-                .size(15.0)
-                .color(CREAM),
-        )
-        .fill(ROYAL)
-        .stroke(Stroke::new(1.0_f32, LAVENDER))
-        .rounding(8.0);
-        if ui.add_sized([ui.available_width(), 40.0], cta).clicked() {
-            self.complete_setup(ctx);
-        }
-        ui.add_space(6.0);
-        ui.vertical_centered(|ui| {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Saved to {}",
-                    BindrConfig::options_txt_path().display()
-                ))
-                .small()
-                .color(TEXT_MUTED),
-            );
-        });
-    }
-
-    fn commit_config(&mut self, ctx: &egui::Context) {
-        self.runtime.sync_config(self.config.clone());
-        apply_ui_visuals(ctx, self.config.ui_mode);
-        if let Err(err) = self.config.save() {
-            self.status_message = Some(format!("Failed to save config: {err}"));
+        self.detect_pending = false;
+        let vk = self.runtime.detected_vk.swap(0, Ordering::Relaxed);
+        if vk != 0 {
+            self.selected_vk = vk;
+            self.status = format!("Detected {} (0x{vk:02X}).", self.key_name(vk));
         }
     }
 
-    fn select_key(&mut self, vk: u16) {
-        self.selected_vk = vk;
-        let existing = match self.layer_view {
-            LayerView::FnCapsLock => self.config.capslock_fn.layer_binds.get(&vk),
-            LayerView::Base | LayerView::LanguagePreview => self.config.base_remaps.get(&vk),
+    fn poll_hotkey_recording(&mut self) {
+        let Some(target) = self.recording else {
+            return;
         };
-        self.draft = ActionDraft::from_action(existing);
+        if self.runtime.record_hotkey_mode.load(Ordering::Relaxed) {
+            return;
+        }
+        self.recording = None;
+        let recorded = self
+            .runtime
+            .recorded_hotkey
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(chord) = recorded else {
+            return;
+        };
+        let shown = chord.display();
+        match target {
+            HotkeyTarget::NewShortcut => {
+                self.new_shortcut_trigger = Some(chord);
+                self.status = format!("Recorded trigger [{shown}].");
+            }
+            HotkeyTarget::LanguageToggle => {
+                self.record();
+                self.config.language_toggle_hotkey = chord;
+                self.commit();
+                self.status = format!("Language Swap toggle hotkey set to [{shown}].");
+            }
+            HotkeyTarget::LanguageCycle => {
+                self.record();
+                self.config.language_cycle_hotkey = chord;
+                self.commit();
+                self.status = format!("Cycle Language hotkey set to [{shown}].");
+            }
+        }
     }
 
-    fn poll_hook_captures(&mut self, ctx: &egui::Context) {
-        // Check if physical key detection completed
-        let detected = self.runtime.detected_vk.swap(0, Ordering::Relaxed);
-        if detected != 0 {
-            self.select_key(detected);
-            self.active_tab = WorkspaceTab::KeyInspector;
-            self.status_message = Some(format!(
-                "Selected physical key: {}",
-                vk_friendly_name(detected, self.config.keyboard_layout)
-            ));
+    fn refresh_live_state(&mut self) {
+        self.fn_held = self.runtime.capslock_fn_held.load(Ordering::Relaxed);
+        if self.config.ui_mode == UiMode::RichNative {
+            if let Ok(held) = self.runtime.held_physical_keys.lock() {
+                self.held_keys.clone_from(&held);
+            }
+        } else {
+            self.held_keys.clear();
         }
-
-        // Check if hotkey recording completed
-        if self.capture_target != HotkeyCaptureTarget::None
-            && !self.runtime.record_hotkey_mode.load(Ordering::Relaxed)
+        // The cycle hotkey switches language inside the hook; mirror it here.
+        let live = self.runtime.current_active_language_id();
+        if live != self.config.active_language_id && self.config.enabled_languages.contains(&live)
         {
-            let captured = self
-                .runtime
-                .recorded_hotkey
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take());
-            if let Some(chord) = captured {
-                match self.capture_target {
-                    HotkeyCaptureTarget::LangToggle => {
-                        self.config.language_toggle_hotkey = chord.clone();
-                        self.status_message =
-                            Some(format!("Language toggle hotkey set to {}", chord.display()));
-                        self.commit_config(ctx);
-                    }
-                    HotkeyCaptureTarget::LangCycle => {
-                        self.config.language_cycle_hotkey = chord.clone();
-                        self.status_message =
-                            Some(format!("Language cycle hotkey set to {}", chord.display()));
-                        self.commit_config(ctx);
-                    }
-                    HotkeyCaptureTarget::NewShortcut => {
-                        self.new_shortcut_trigger = chord.clone();
-                        self.status_message = Some(format!("Captured trigger {}", chord.display()));
-                    }
-                    HotkeyCaptureTarget::None => {}
-                }
-                self.capture_target = HotkeyCaptureTarget::None;
-            }
+            self.config.active_language_id = live;
         }
     }
 
-    fn draw_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let is_rich = self.config.ui_mode == UiMode::RichNative;
-        let paused = self.runtime.paused_by_user.load(Ordering::Relaxed);
-        let panic = self.runtime.panic_triggered.load(Ordering::Relaxed);
-        let game_mode = self.runtime.effective_game_mode();
-        let lang_on = self.runtime.language_swap_active.load(Ordering::Relaxed);
-        let active_lang_id = self.runtime.current_active_language_id();
-        let active_pack = find_language_pack(&active_lang_id);
+    fn enter_workspace(&mut self) {
+        self.step = OnboardingStep::Workspace;
+        self.returning_started_at = None;
+        self.setup_from_workspace = false;
+    }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(egui::RichText::new("BINDR").strong().color(CREAM));
-            if self.is_admin {
-                ui.label(egui::RichText::new("[Administrator]").small().color(GOLD));
-            } else {
-                ui.label(egui::RichText::new("[Standard User]").small().color(EMERALD));
+    // -----------------------------------------------------------------------
+    // Update
+    // -----------------------------------------------------------------------
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick => self.on_tick(),
+            Message::WindowResized(size) => {
+                if size.width < 1.0 || size.height < 1.0 {
+                    // Windows reports a zero size when the window is minimized.
+                    if self.config.minimize_to_tray
+                        && !self.runtime.window_hidden_to_tray.load(Ordering::Relaxed)
+                        && tray::hide_main_window_to_tray(&self.runtime)
+                    {
+                        self.status =
+                            "Bindr is running in the system tray. Click the tray icon to reopen."
+                                .to_string();
+                    }
+                } else {
+                    self.window_size = size;
+                }
             }
 
-            ui.separator();
-
-            // Engine status pill & Pause toggle
-            let (status_text, status_color) = if panic {
-                ("PAUSED (PANIC)", CORAL)
-            } else if paused {
-                ("PAUSED", AMBER)
-            } else {
-                match game_mode {
-                    GameModeBehavior::Normal => ("ACTIVE", EMERALD),
-                    GameModeBehavior::GamingSafe => ("GAMING SAFE", CORAL),
-                    GameModeBehavior::FullPause => ("PAUSED (GAME)", TEXT_MUTED),
+            // ---------------- Setup flow ----------------
+            Message::GetStarted => {
+                self.step = OnboardingStep::FnKeyCheck;
+                self.fn_check_outcome = None;
+            }
+            Message::StartFnCheck => {
+                self.runtime.detected_fn_vk.store(0, Ordering::Relaxed);
+                self.runtime.fn_test_mode.store(true, Ordering::Relaxed);
+                self.fn_check_started_at = Some(Instant::now());
+                self.fn_check_outcome = None;
+                self.fn_check_rejected = None;
+            }
+            Message::FnHiddenUseCapsLock => {
+                self.cancel_fn_check();
+                self.apply_hidden_fn(false);
+            }
+            Message::SetFnTrigger(vk) => {
+                self.record();
+                if vk == VK_HARDWARE_FN {
+                    self.config.capslock_fn.has_hardware_fn = true;
                 }
-            };
+                self.set_fn_trigger(vk);
+                self.commit();
+                self.status = format!("Virtual Fn trigger set to {}.", trigger_name(vk));
+            }
+            Message::ShowHardwareFnKey(show) => {
+                self.record();
+                self.config.capslock_fn.has_hardware_fn = show;
+                if !show && self.config.capslock_fn.trigger_vk == VK_HARDWARE_FN {
+                    self.set_fn_trigger(VK_CAPITAL);
+                }
+                self.commit();
+            }
+            Message::ContinueToDesign => {
+                self.cancel_fn_check();
+                self.step = OnboardingStep::DesignChoice;
+            }
+            Message::BackToFnCheck => self.step = OnboardingStep::FnKeyCheck,
+            Message::CancelSetup => {
+                self.cancel_fn_check();
+                self.enter_workspace();
+            }
+            Message::ChooseDesign(mode) => {
+                self.record();
+                self.config.ui_mode = mode;
+                self.config.has_completed_setup = true;
+                self.config.has_checked_fn = true;
+                self.commit();
+                self.held_keys.clear();
+                self.enter_workspace();
+                self.status = format!(
+                    "{} design selected. Settings saved to %APPDATA%\\Bindr.",
+                    mode.label()
+                );
+            }
+            Message::EnterWorkspace => self.enter_workspace(),
 
-            ui.colored_label(status_color, egui::RichText::new(format!("● {status_text}")).strong());
-            if panic {
-                if ui.button("Clear Panic & Resume").clicked() {
+            // ---------------- Sidebar ----------------
+            Message::OpenSetup => {
+                self.step = OnboardingStep::FnKeyCheck;
+                self.setup_from_workspace = true;
+                self.fn_check_outcome = None;
+                self.fn_check_rejected = None;
+            }
+            Message::SetUiMode(mode) => {
+                if mode != self.config.ui_mode {
+                    self.record();
+                    self.config.ui_mode = mode;
+                    self.commit();
+                    self.held_keys.clear();
+                    self.status = format!("Switched to the {} design.", mode.short_label());
+                }
+            }
+            Message::SelectTab(tab) => self.tab = tab,
+            Message::MinimizeToTray => {
+                self.status = if tray::hide_main_window_to_tray(&self.runtime) {
+                    "Bindr is running in the system tray. Click the tray icon to reopen."
+                        .to_string()
+                } else {
+                    "Could not find the Bindr window to hide.".to_string()
+                };
+            }
+            Message::SetLanguageSwap(on) => {
+                self.runtime.language_swap_active.store(on, Ordering::Relaxed);
+                self.runtime.request_ui_repaint();
+                self.status = if on {
+                    "Language Swap is on.".to_string()
+                } else {
+                    "Language Swap is off.".to_string()
+                };
+            }
+            Message::TogglePause => {
+                if self.runtime.panic_triggered.load(Ordering::Relaxed) {
                     self.runtime.clear_panic();
-                }
-            } else if ui
-                .button(if paused { "Resume" } else { "Pause" })
-                .clicked()
-            {
-                let next = !paused;
-                self.runtime.paused_by_user.store(next, Ordering::Relaxed);
-                if next {
-                    self.runtime.release_active_remaps();
-                }
-            }
-
-            ui.separator();
-
-            // Language Swap status badge + quick click toggle
-            let lang_label = if let Some(pack) = &active_pack {
-                if lang_on {
-                    format!("LANG: {} ({}) ON", pack.native_name, pack.badge)
+                    self.status = "Panic cleared. Engine resumed.".to_string();
                 } else {
-                    format!("LANG: {} OFF", pack.badge)
-                }
-            } else {
-                "LANG: OFF".to_string()
-            };
-            let lang_color = if lang_on { LAVENDER } else { TEXT_MUTED };
-            if ui
-                .button(egui::RichText::new(lang_label).color(lang_color))
-                .on_hover_text(format!(
-                    "Toggle hotkey: {} | Cycle: {}",
-                    self.config.language_toggle_hotkey.display(),
-                    self.config.language_cycle_hotkey.display()
-                ))
-                .clicked()
-            {
-                self.runtime
-                    .language_swap_active
-                    .store(!lang_on, Ordering::Relaxed);
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // UI Performance Mode Switcher
-                let next_mode = if is_rich {
-                    UiMode::Minimalistic
-                } else {
-                    UiMode::RichNative
-                };
-                if ui
-                    .button(format!("UI: {}", self.config.ui_mode.label()))
-                    .on_hover_text("Click to switch between Minimalistic (low-spec) and Rich Native UI")
-                    .clicked()
-                {
-                    self.config.ui_mode = next_mode;
-                    self.config.has_completed_setup = true;
-                    self.commit_config(ctx);
-                }
-
-                if ui
-                    .button(egui::RichText::new("Setup / Fn Check").color(LILAC))
-                    .on_hover_text("Reopen the layout, Fn key and UI design setup")
-                    .clicked()
-                {
-                    self.show_setup_modal = true;
-                }
-
-                let remaps_count = self.runtime.total_remaps_fired.load(Ordering::Relaxed);
-                ui.label(
-                    egui::RichText::new(format!("Events: {remaps_count}"))
-                        .small()
-                        .weak(),
-                );
-            });
-        });
-
-        ui.add_space(4.0);
-
-        // Row 2: Size Dropdown, Layout Dropdown, Layer View, Detect Physical Key
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Size:");
-            let prev_size = self.config.keyboard_size;
-            egui::ComboBox::from_id_salt("kb_size_combo")
-                .selected_text(self.config.keyboard_size.label())
-                .width(210.0)
-                .show_ui(ui, |ui| {
-                    for sz in KeyboardSize::ALL {
-                        ui.selectable_value(&mut self.config.keyboard_size, sz, sz.label())
-                            .on_hover_text(sz.description());
+                    let paused = !self.runtime.paused_by_user.load(Ordering::Relaxed);
+                    self.runtime.paused_by_user.store(paused, Ordering::Relaxed);
+                    if paused {
+                        self.runtime.release_active_remaps();
                     }
-                });
-            if self.config.keyboard_size != prev_size {
-                self.commit_config(ctx);
-            }
-
-            ui.add_space(6.0);
-            ui.label("Layout:");
-            let prev_layout = self.config.keyboard_layout;
-            egui::ComboBox::from_id_salt("kb_layout_combo")
-                .selected_text(self.config.keyboard_layout.label())
-                .width(190.0)
-                .show_ui(ui, |ui| {
-                    for l in KeyboardLayoutKind::ALL {
-                        ui.selectable_value(&mut self.config.keyboard_layout, l, l.label());
-                    }
-                });
-            if self.config.keyboard_layout != prev_layout {
-                self.commit_config(ctx);
-            }
-
-            ui.separator();
-
-            // Layer View Switcher
-            for view in [LayerView::Base, LayerView::FnCapsLock, LayerView::LanguagePreview] {
-                let selected = self.layer_view == view;
-                if ui.selectable_label(selected, view.label()).clicked() {
-                    self.layer_view = view;
-                    let vk = self.selected_vk;
-                    self.select_key(vk);
+                    self.runtime.request_ui_repaint();
+                    self.status = if paused {
+                        "Engine paused. Keys pass through untouched.".to_string()
+                    } else {
+                        "Engine resumed.".to_string()
+                    };
                 }
             }
-
-            ui.separator();
-
-            let detecting = self.runtime.detect_next_key_mode.load(Ordering::Relaxed);
-            let detect_label = if detecting {
-                "Press any key on keyboard..."
-            } else {
-                "Detect Physical Key"
-            };
-            if ui
-                .button(
-                    egui::RichText::new(detect_label).color(if detecting {
-                        GOLD
-                    } else {
-                        ui.visuals().text_color()
-                    }),
-                )
-                .clicked()
-            {
-                self.runtime
-                    .detect_next_key_mode
-                    .store(!detecting, Ordering::Relaxed);
+            Message::ClearPanic => {
+                self.runtime.clear_panic();
+                self.status = "Panic cleared. Engine resumed.".to_string();
             }
-        });
-    }
 
-    fn draw_visual_keyboard(&mut self, ui: &mut egui::Ui) {
-        let (keycaps, board_w, board_h) = build_keyboard_layout_with_fn(
-            self.config.keyboard_size,
-            self.config.keyboard_layout,
-            self.config.capslock_fn.has_hardware_fn,
-            self.config.capslock_fn.trigger_vk,
-        );
-        let is_rich = self.config.ui_mode == UiMode::RichNative;
-
-        let avail_w = ui.available_width().max(320.0);
-        let pad = if is_rich { 14.0 } else { 8.0 };
-        let unit_px = ((avail_w - pad * 2.0) / board_w).clamp(22.0, 50.0);
-        let total_px_w = board_w * unit_px + pad * 2.0;
-        let total_px_h = board_h * unit_px + pad * 2.0;
-
-        let held_keys: HashSet<u16> = if is_rich {
-            self.runtime
-                .held_physical_keys
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
-        };
-        let fn_held_now = self.runtime.capslock_fn_held.load(Ordering::Relaxed);
-        let active_lang_id = self.runtime.current_active_language_id();
-        let active_pack = find_language_pack(&active_lang_id);
-        let custom_lang_map = self.config.custom_language_overrides.get(&active_lang_id);
-
-        let (canvas_rect, response) =
-            ui.allocate_exact_size(Vec2::new(total_px_w, total_px_h), Sense::click());
-        let painter = ui.painter_at(canvas_rect);
-
-        // Keyboard case background
-        let case_border = Stroke::new(if is_rich { 1.5_f32 } else { 1.0_f32 }, CASE_BORDER);
-        painter.rect(
-            canvas_rect,
-            Rounding::same(if is_rich { 10.0 } else { 3.0 }),
-            CASE_BG,
-            case_border,
-        );
-
-        let origin = Pos2::new(canvas_rect.min.x + pad, canvas_rect.min.y + pad);
-        let gap = (unit_px * 0.08).clamp(2.0, 4.0);
-        let pointer_pos = response.hover_pos();
-        let clicked_pos = if response.clicked() {
-            response.interact_pointer_pos()
-        } else {
-            None
-        };
-
-        let mut clicked_vk: Option<u16> = None;
-
-        for cap in &keycaps {
-            let hit = is_pointer_over_key(cap, origin, unit_px, gap, clicked_pos);
-            if hit {
-                clicked_vk = Some(cap.vk);
+            // ---------------- Header & keyboard ----------------
+            Message::SizeChanged(size) => {
+                self.record();
+                self.config.keyboard_size = size;
+                self.commit();
             }
-            let hovered = is_pointer_over_key(cap, origin, unit_px, gap, pointer_pos);
-            let selected = self.selected_vk == cap.vk;
-            let physically_held = is_rich && held_keys.contains(&cap.vk);
-
-            let (badge_text, badge_color, key_tint) =
-                self.compute_key_overlay(cap, active_pack.as_ref(), custom_lang_map, fn_held_now);
-
-            draw_single_keycap(
-                &painter,
-                cap,
-                KeycapDrawStyle {
-                    origin,
-                    unit_px,
-                    gap,
-                    is_rich,
-                    selected,
-                    hovered,
-                    physically_held,
-                    badge: badge_text.as_deref(),
-                    badge_color,
-                    tint: key_tint,
-                },
-            );
-        }
-
-        if let Some(vk) = clicked_vk {
-            self.select_key(vk);
-        }
-    }
-
-    fn compute_key_overlay(
-        &self,
-        cap: &KeyCapDef,
-        active_pack: Option<&crate::languages::LanguagePack>,
-        custom_lang_map: Option<&std::collections::BTreeMap<u16, String>>,
-        fn_held_now: bool,
-    ) -> (Option<String>, Color32, Option<Color32>) {
-        let fn_trigger_vk = self.fn_trigger_vk();
-        let fn_cfg = &self.config.capslock_fn;
-        let is_hardware_fn_cap = fn_cfg.has_hardware_fn && cap.vk == VK_HARDWARE_FN;
-        let is_fn_key = cap.vk == fn_trigger_vk || is_hardware_fn_cap;
-        let fn_color = if fn_held_now { GOLD } else { AMBER };
-
-        match self.layer_view {
-            LayerView::Base => {
-                if let Some(action) = self.config.base_remaps.get(&cap.vk) {
-                    let col = if matches!(action, RemapAction::Media(_)) {
-                        EMERALD
-                    } else {
-                        LAVENDER
-                    };
-                    (Some(action.short_summary()), col, Some(col))
-                } else if is_fn_key && (fn_cfg.enabled || is_hardware_fn_cap) {
-                    let label = if fn_cfg.enabled && cap.vk == fn_trigger_vk {
-                        "FN HOLD"
-                    } else {
-                        "FN KEY"
-                    };
-                    (Some(label.to_string()), fn_color, Some(fn_color))
+            Message::LayoutChanged(layout) => {
+                self.record();
+                self.config.keyboard_layout = layout;
+                self.commit();
+            }
+            Message::SetLayerView(layer) => self.layer_view = layer,
+            Message::DetectPhysicalKey => {
+                if self.detect_pending {
+                    self.runtime
+                        .detect_next_key_mode
+                        .store(false, Ordering::Relaxed);
+                    self.detect_pending = false;
                 } else {
-                    (None, TEXT_MUTED, None)
+                    self.runtime.detected_vk.store(0, Ordering::Relaxed);
+                    self.runtime
+                        .detect_next_key_mode
+                        .store(true, Ordering::Relaxed);
+                    self.detect_pending = true;
+                    self.status = "Press any physical key to select it.".to_string();
                 }
             }
-            LayerView::FnCapsLock => {
-                if is_fn_key {
-                    (Some("FN KEY".to_string()), GOLD, Some(GOLD))
-                } else if let Some(action) = fn_cfg.layer_binds.get(&cap.vk) {
-                    let col = if matches!(action, RemapAction::Media(_)) {
-                        EMERALD
-                    } else {
-                        AMBER
-                    };
-                    (Some(action.short_summary()), col, Some(col))
-                } else {
-                    (None, TEXT_MUTED, None)
+            Message::Undo => {
+                if let Some(previous) = self.history.undo(&self.config) {
+                    self.config = previous;
+                    self.last_override_edit = None;
+                    self.commit();
+                    self.status = "Undid the last change.".to_string();
                 }
             }
-            LayerView::LanguagePreview => {
-                if let Some(pack) = active_pack {
-                    if let Some(out) = lookup_language_output(pack, custom_lang_map, cap.vk, false) {
-                        return (Some(out), LILAC, Some(LILAC));
-                    }
+            Message::Redo => {
+                if let Some(next) = self.history.redo(&self.config) {
+                    self.config = next;
+                    self.last_override_edit = None;
+                    self.commit();
+                    self.status = "Redid the change.".to_string();
                 }
-                (None, TEXT_MUTED, None)
             }
-        }
-    }
+            Message::CanvasEvent(event) => self.on_canvas_event(event),
 
-    fn draw_workspace_tabs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
-            for (tab, label) in [
-                (WorkspaceTab::KeyInspector, "1. Key & 60% Fn Inspector"),
-                (WorkspaceTab::Shortcuts, "2. Spotify / Media Shortcuts"),
-                (WorkspaceTab::Languages, "3. Zero-Install Language Swap"),
-                (WorkspaceTab::Safety, "4. Gaming, Admin & Panic"),
-            ] {
-                if ui.selectable_label(self.active_tab == tab, label).clicked() {
-                    self.active_tab = tab;
-                }
+            // ---------------- Remap tab ----------------
+            Message::ResetSelectedKey => self.assign(None),
+            Message::AssignAction(action) => self.assign(Some(action)),
+            Message::SetFnEnabled(on) => {
+                self.record();
+                self.config.capslock_fn.enabled = on;
+                self.commit();
             }
-        });
-        ui.separator();
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.active_tab {
-                WorkspaceTab::KeyInspector => self.draw_key_inspector_tab(ui, ctx),
-                WorkspaceTab::Shortcuts => self.draw_shortcuts_tab(ui, ctx),
-                WorkspaceTab::Languages => self.draw_languages_tab(ui, ctx),
-                WorkspaceTab::Safety => self.draw_safety_tab(ui, ctx),
-            });
-    }
-
-    fn draw_key_inspector_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let key_name = vk_friendly_name(self.selected_vk, self.config.keyboard_layout);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Selected Key: {key_name}"));
-            ui.label(
-                egui::RichText::new(format!("(VK 0x{:02X})", self.selected_vk))
-                    .small()
-                    .weak(),
-            );
-            ui.separator();
-            ui.label("Editing Target Layer:");
-            let is_fn_layer = self.layer_view == LayerView::FnCapsLock;
-            if ui.selectable_label(!is_fn_layer, "Base Layer").clicked() {
-                self.layer_view = LayerView::Base;
-                self.select_key(self.selected_vk);
+            Message::SetTapAction(action) => {
+                self.record();
+                self.config.capslock_fn.tap_action = action;
+                self.commit();
             }
-            let fn_layer_label = format!(
-                "Fn Layer (Hold {})",
-                fn_trigger_label(self.fn_trigger_vk())
-            );
-            if ui
-                .selectable_label(is_fn_layer, fn_layer_label)
-                .clicked()
-            {
+            Message::ApplySurvivalPreset => {
+                self.record();
+                self.config.capslock_fn.layer_binds = default_fn_layer_binds();
+                self.config.capslock_fn.enabled = true;
                 self.layer_view = LayerView::FnCapsLock;
-                self.select_key(self.selected_vk);
+                self.commit();
+                self.status = "60% survival preset applied: arrows, media, F1–F12 and navigation on the Fn layer.".to_string();
             }
-        });
-
-        ui.add_space(6.0);
-
-        ui.columns(2, |cols| {
-            // Left column: Selected key binding editor
-            cols[0].group(|ui| {
-                if self.layer_view == LayerView::FnCapsLock {
-                    ui.strong(format!(
-                        "Action while holding {} + this key",
-                        fn_trigger_label(self.fn_trigger_vk())
-                    ));
-                } else {
-                    ui.strong("Base Layer Key Remap");
-                }
-                ui.add_space(4.0);
-
-                render_action_draft_editor(ui, &mut self.draft, self.config.keyboard_layout);
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Apply Binding").clicked() {
-                        let new_action = self.draft.to_action();
-                        if self.layer_view == LayerView::FnCapsLock {
-                            match new_action {
-                                Some(act) => {
-                                    self.config
-                                        .capslock_fn
-                                        .layer_binds
-                                        .insert(self.selected_vk, act);
-                                }
-                                None => {
-                                    self.config
-                                        .capslock_fn
-                                        .layer_binds
-                                        .remove(&self.selected_vk);
-                                }
-                            }
-                        } else {
-                            match new_action {
-                                Some(act) => {
-                                    self.config.base_remaps.insert(self.selected_vk, act);
-                                }
-                                None => {
-                                    self.config.base_remaps.remove(&self.selected_vk);
-                                }
-                            }
-                        }
-                        self.status_message = Some(format!("Updated binding for {key_name}."));
-                        self.commit_config(ctx);
-                    }
-
-                    if ui.button("Reset This Key").clicked() {
-                        if self.layer_view == LayerView::FnCapsLock {
-                            self.config
-                                .capslock_fn
-                                .layer_binds
-                                .remove(&self.selected_vk);
-                        } else {
-                            self.config.base_remaps.remove(&self.selected_vk);
-                        }
-                        self.draft = ActionDraft::from_action(None);
-                        self.status_message = Some(format!("Cleared binding on {key_name}."));
-                        self.commit_config(ctx);
-                    }
-                });
-            });
-
-            // Right column: 60% CapsLock Virtual Fn settings & Survival Preset
-            cols[1].group(|ui| {
-                ui.strong("60% CapsLock Virtual Fn Layer (Tap-Hold)");
-                let mut fn_enabled = self.config.capslock_fn.enabled;
-                if ui
-                    .checkbox(
-                        &mut fn_enabled,
-                        "Enable Hold CapsLock as Virtual Fn Key",
-                    )
-                    .changed()
-                {
-                    self.config.capslock_fn.enabled = fn_enabled;
-                    self.commit_config(ctx);
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("Quick Tap CapsLock alone:");
-                    let tap_label = self.config.capslock_fn.tap_action.short_summary();
-                    egui::ComboBox::from_id_salt("capslock_tap_combo")
-                        .selected_text(tap_label)
-                        .show_ui(ui, |ui| {
-                            let choices = [
-                                ("Normal CapsLock", RemapAction::Key(VK_CAPITAL)),
-                                ("Escape (60% Favorite)", RemapAction::Key(0x1B)),
-                                (
-                                    "Spotify / Media Play-Pause",
-                                    RemapAction::Media(MediaAction::PlayPause),
-                                ),
-                                ("Toggle Language Swap", RemapAction::ToggleLanguageSwap),
-                            ];
-                            for (lbl, act) in choices {
-                                if ui
-                                    .selectable_label(self.config.capslock_fn.tap_action == act, lbl)
-                                    .clicked()
-                                {
-                                    self.config.capslock_fn.tap_action = act;
-                                    self.commit_config(ctx);
-                                }
-                            }
-                        });
-                });
-
-                ui.add_space(4.0);
-                ui.label("Built-in Fn Layer includes: IJKL/WASD Arrows, 1-= as F1-F12, Backspace->Del, P/Space=Play/Pause, N/]=Next Track, B/[=Prev Track, U/O/M=Volume.");
-
-                ui.add_space(4.0);
-                if ui
-                    .button("Apply 60% CapsLock Survival Preset")
-                    .clicked()
-                {
-                    self.config.capslock_fn.enabled = true;
-                    self.config.capslock_fn.layer_binds = default_fn_layer_binds();
-                    self.layer_view = LayerView::FnCapsLock;
-                    self.select_key(self.selected_vk);
-                    self.status_message =
-                        Some("Restored default 60% CapsLock Virtual Fn preset.".to_string());
-                    self.commit_config(ctx);
-                }
-
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("Virtual Fn Trigger & Hardware Fn")
-                        .strong()
-                        .color(GOLD),
-                );
-                self.draw_fn_trigger_controls(ui, ctx, "inspector_fn_trigger_combo");
-            });
-        });
-    }
-
-    fn draw_shortcuts_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.strong("Global Media & Shortcut Remapping (Works while Spotify / Media Apps are in Background)");
-        ui.label("Test sending OS-level media keys directly right now:");
-        ui.horizontal_wrapped(|ui| {
-            for media in MediaAction::ALL {
-                if ui.button(media.short_badge()).clicked() {
-                    trigger_media_action(media);
-                    self.status_message = Some(format!("Sent {}", media.label()));
+            Message::SelectPaletteCategory(category) => self.palette_category = category,
+            Message::ToggleChordModifier(modifier) => {
+                let draft = &mut self.chord_draft;
+                match modifier {
+                    ChordModifier::Ctrl => draft.ctrl = !draft.ctrl,
+                    ChordModifier::Alt => draft.alt = !draft.alt,
+                    ChordModifier::Shift => draft.shift = !draft.shift,
+                    ChordModifier::Win => draft.win = !draft.win,
                 }
             }
-        });
-
-        ui.separator();
-        ui.strong("Active Global Shortcuts");
-
-        let mut remove_idx: Option<usize> = None;
-        let mut changed = false;
-
-        for (idx, sc) in self.config.shortcuts.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut sc.enabled, "").changed() {
-                    changed = true;
+            Message::ChordKeyPicked(choice) => self.chord_draft.key = Some(choice),
+            Message::AssignCustomChord => match self.chord_draft.key {
+                Some(choice) => {
+                    let d = &self.chord_draft;
+                    let action = chord(d.ctrl, d.alt, d.shift, d.win, choice.vk);
+                    self.assign(Some(action));
                 }
-                ui.strong(&sc.name);
-                ui.label(format!("[{}]", sc.trigger.display()));
-                ui.label("->");
-                ui.colored_label(EMERALD, sc.action.short_summary());
-                if ui.button("Remove").clicked() {
-                    remove_idx = Some(idx);
-                }
-            });
-        }
-        if let Some(idx) = remove_idx {
-            self.config.shortcuts.remove(idx);
-            changed = true;
-        }
-        if changed {
-            self.commit_config(ctx);
-        }
-
-        ui.separator();
-        ui.group(|ui| {
-            ui.strong("Add New Global Shortcut");
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Name:");
-                ui.text_edit_singleline(&mut self.new_shortcut_name);
-
-                let capturing = self.capture_target == HotkeyCaptureTarget::NewShortcut
-                    && self.runtime.record_hotkey_mode.load(Ordering::Relaxed);
-                let btn_text = if capturing {
-                    "Press shortcut chord now..."
+                None => self.status = "Pick a key for the chord first.".to_string(),
+            },
+            Message::TextMacroChanged(value) => self.text_macro = value,
+            Message::AssignTextMacro => {
+                if self.text_macro.is_empty() {
+                    self.status = "Type the text the key should produce first.".to_string();
                 } else {
-                    "Record Trigger Hotkey"
-                };
-                if ui.button(btn_text).clicked() {
-                    self.capture_target = HotkeyCaptureTarget::NewShortcut;
+                    let action = RemapAction::Text(self.text_macro.clone());
+                    self.assign(Some(action));
+                }
+            }
+
+            // ---------------- Media & Shortcuts tab ----------------
+            Message::TestMedia(media) => {
+                trigger_media_action(media);
+                self.status = format!("Sent {}.", media.label());
+            }
+            Message::ShortcutToggled(index, on) => {
+                if index < self.config.shortcuts.len() {
+                    self.record();
+                    self.config.shortcuts[index].enabled = on;
+                    self.commit();
+                }
+            }
+            Message::RemoveShortcut(index) => {
+                if index < self.config.shortcuts.len() {
+                    self.record();
+                    let removed = self.config.shortcuts.remove(index);
+                    self.commit();
+                    self.status = format!("Removed shortcut \"{}\".", removed.name);
+                }
+            }
+            Message::NewShortcutNameChanged(name) => self.new_shortcut_name = name,
+            Message::NewShortcutMediaPicked(media) => self.new_shortcut_media = media,
+            Message::RecordHotkey(target) => {
+                if self.recording == Some(target) {
+                    self.runtime
+                        .record_hotkey_mode
+                        .store(false, Ordering::Relaxed);
+                    self.recording = None;
+                } else {
+                    if let Ok(mut slot) = self.runtime.recorded_hotkey.lock() {
+                        *slot = None;
+                    }
                     self.runtime
                         .record_hotkey_mode
                         .store(true, Ordering::Relaxed);
+                    self.recording = Some(target);
+                    self.status = "Press the full key combination now…".to_string();
                 }
-                ui.label(format!("Trigger: [{}]", self.new_shortcut_trigger.display()));
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Target Media Action:");
-                egui::ComboBox::from_id_salt("new_shortcut_media_combo")
-                    .selected_text(self.new_shortcut_media.label())
-                    .show_ui(ui, |ui| {
-                        for m in MediaAction::ALL {
-                            ui.selectable_value(&mut self.new_shortcut_media, m, m.label());
-                        }
-                    });
-
-                if ui.button("Add Shortcut").clicked() {
-                    let id = format!("custom_{}", self.config.shortcuts.len() + 1);
-                    self.config.shortcuts.push(ShortcutBinding {
-                        id,
-                        name: if self.new_shortcut_name.trim().is_empty() {
-                            self.new_shortcut_media.label().to_string()
-                        } else {
-                            self.new_shortcut_name.trim().to_string()
-                        },
-                        trigger: self.new_shortcut_trigger.clone(),
-                        action: RemapAction::Media(self.new_shortcut_media),
-                        enabled: true,
-                    });
-                    self.commit_config(ctx);
-                }
-            });
-        });
-    }
-
-    fn draw_languages_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let lang_on = self.runtime.language_swap_active.load(Ordering::Relaxed);
-        let active_id = self.runtime.current_active_language_id();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Zero-Install Language Swap (Direct Unicode Injection)");
-            ui.separator();
-            if ui
-                .button(if lang_on {
-                    "Language Swap: ON (Click to Turn Off)"
-                } else {
-                    "Language Swap: OFF (Click to Turn On)"
-                })
-                .clicked()
-            {
-                self.runtime
-                    .language_swap_active
-                    .store(!lang_on, Ordering::Relaxed);
             }
-        });
+            Message::AddShortcut => self.add_shortcut(),
 
-        ui.label("Language Swap only activates via your configured hotkey chord so regular keys like 'B' never switch languages accidentally. Shortcuts like Ctrl+C / Ctrl+V / Alt+Tab always pass through.");
-
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "Toggle Hotkey: [{}]",
-                self.config.language_toggle_hotkey.display()
-            ));
-            let rec_toggle = self.capture_target == HotkeyCaptureTarget::LangToggle
-                && self.runtime.record_hotkey_mode.load(Ordering::Relaxed);
-            if ui
-                .button(if rec_toggle {
-                    "Press Toggle Hotkey..."
+            // ---------------- Language Swap tab ----------------
+            Message::LanguageCycleToggled(id, include) => {
+                self.record();
+                let langs = &mut self.config.enabled_languages;
+                if include {
+                    if !langs.contains(&id) {
+                        langs.push(id);
+                    }
                 } else {
-                    "Record Toggle Hotkey"
-                })
-                .clicked()
-            {
-                self.capture_target = HotkeyCaptureTarget::LangToggle;
-                self.runtime
-                    .record_hotkey_mode
-                    .store(true, Ordering::Relaxed);
+                    langs.retain(|lang| *lang != id);
+                    if self.config.active_language_id == id {
+                        if let Some(first) = self.config.enabled_languages.first() {
+                            self.config.active_language_id = first.clone();
+                        }
+                    }
+                }
+                self.commit();
+            }
+            Message::ActivateLanguage(id) => {
+                self.record();
+                if !self.config.enabled_languages.contains(&id) {
+                    self.config.enabled_languages.push(id.clone());
+                }
+                self.config.active_language_id = id;
+                self.layer_view = LayerView::LanguagePreview;
+                self.commit();
+                if let Some(pack) = self.active_pack() {
+                    self.status = format!(
+                        "{} ({}) is the active language, previewed on the keyboard.",
+                        pack.native_name, pack.badge
+                    );
+                }
+            }
+            Message::TypingTestChanged(value) => self.typing_test = value,
+            Message::LanguageOverrideChanged(vk, value) => {
+                let lang = self.config.active_language_id.clone();
+                let field = Some((lang.clone(), vk));
+                if self.last_override_edit != field {
+                    self.record();
+                    self.last_override_edit = field;
+                }
+                let overrides = &mut self.config.custom_language_overrides;
+                let map = overrides.entry(lang.clone()).or_default();
+                if value.is_empty() {
+                    map.remove(&vk);
+                    if map.is_empty() {
+                        overrides.remove(&lang);
+                    }
+                } else {
+                    map.insert(vk, value);
+                }
+                self.commit();
             }
 
-            ui.separator();
-
-            ui.label(format!(
-                "Cycle Language Hotkey: [{}]",
-                self.config.language_cycle_hotkey.display()
-            ));
-            let rec_cycle = self.capture_target == HotkeyCaptureTarget::LangCycle
-                && self.runtime.record_hotkey_mode.load(Ordering::Relaxed);
-            if ui
-                .button(if rec_cycle {
-                    "Press Cycle Hotkey..."
-                } else {
-                    "Record Cycle Hotkey"
-                })
-                .clicked()
-            {
-                self.capture_target = HotkeyCaptureTarget::LangCycle;
-                self.runtime
-                    .record_hotkey_mode
-                    .store(true, Ordering::Relaxed);
+            // ---------------- Safety & Settings tab ----------------
+            Message::SetGameMode(mode) => {
+                self.record();
+                self.config.game_mode = mode;
+                self.commit();
+                if mode != GameModeBehavior::Normal {
+                    self.runtime.release_active_remaps();
+                }
+                self.status = format!("Game mode: {}.", mode.label());
             }
-        });
-
-        ui.separator();
-
-        let packs = builtin_language_packs();
-        ui.columns(2, |cols| {
-            cols[0].group(|ui| {
-                ui.strong("Available Languages");
-                for pack in &packs {
-                    let mut in_cycle = self.config.enabled_languages.contains(&pack.id);
-                    let is_active = active_id == pack.id;
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut in_cycle, "").changed() {
-                            if in_cycle {
-                                if !self.config.enabled_languages.contains(&pack.id) {
-                                    self.config.enabled_languages.push(pack.id.clone());
-                                }
-                            } else if self.config.enabled_languages.len() > 1 {
-                                self.config.enabled_languages.retain(|id| id != &pack.id);
-                                if self.config.active_language_id == pack.id {
-                                    if let Some(first) = self.config.enabled_languages.first() {
-                                        self.config.active_language_id = first.clone();
-                                    }
-                                }
-                            }
-                            self.commit_config(ctx);
-                        }
-                        if ui
-                            .selectable_label(
-                                is_active,
-                                format!("{} — {} ({})", pack.name, pack.native_name, pack.badge),
-                            )
-                            .clicked()
-                        {
-                            if !self.config.enabled_languages.contains(&pack.id) {
-                                self.config.enabled_languages.push(pack.id.clone());
-                            }
-                            self.config.active_language_id = pack.id.clone();
-                            self.layer_view = LayerView::LanguagePreview;
-                            self.commit_config(ctx);
-                        }
-                    });
-                }
-            });
-
-            cols[1].group(|ui| {
-                if let Some(pack) = find_language_pack(&active_id) {
-                    ui.strong(format!("{} ({}) Key Map & Test Box", pack.name, pack.native_name));
-                    ui.label(&pack.description);
-                    ui.add_space(4.0);
-                    ui.label("Live Typing Test Area:");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.lang_test_buffer)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
-                    ui.label("Key Mappings (customize any unshifted key override):");
-
-                    let mut edited_override: Option<(u16, String)> = None;
-                    egui::ScrollArea::vertical()
-                        .id_salt("lang_map_scroll")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("lang_map_grid")
-                                .num_columns(4)
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    ui.strong("Key");
-                                    ui.strong("Normal");
-                                    ui.strong("Shift");
-                                    ui.strong("Custom Override");
-                                    ui.end_row();
-
-                                    for (vk, default_out) in &pack.unshifted {
-                                        let key_lbl = format_vk_short(*vk);
-                                        let shift_out = pack
-                                            .shifted
-                                            .get(vk)
-                                            .map(|s| s.as_str())
-                                            .unwrap_or("-");
-                                        let mut override_val = self
-                                            .config
-                                            .custom_language_overrides
-                                            .get(&pack.id)
-                                            .and_then(|m| m.get(vk))
-                                            .cloned()
-                                            .unwrap_or_default();
-
-                                        ui.label(key_lbl);
-                                        ui.label(default_out);
-                                        ui.label(shift_out);
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut override_val)
-                                                    .desired_width(55.0),
-                                            )
-                                            .changed()
-                                        {
-                                            edited_override = Some((*vk, override_val));
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-
-                    if let Some((vk, val)) = edited_override {
-                        let map = self
-                            .config
-                            .custom_language_overrides
-                            .entry(pack.id)
-                            .or_default();
-                        if val.trim().is_empty() {
-                            map.remove(&vk);
-                        } else {
-                            map.insert(vk, val);
-                        }
-                        self.commit_config(ctx);
-                    }
-                }
-            });
-        });
-    }
-
-    fn draw_safety_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.columns(2, |cols| {
-            // Left: Gaming Mode & Auto-Detection
-            cols[0].group(|ui| {
-                ui.strong("Gaming & Anti-Cheat Protection");
-                ui.label("Choose how Bindr behaves during games:");
-                for mode in GameModeBehavior::ALL {
-                    if ui
-                        .radio_value(&mut self.config.game_mode, mode, mode.label())
-                        .changed()
-                    {
-                        if mode != GameModeBehavior::Normal {
-                            self.runtime.language_swap_active.store(false, Ordering::Relaxed);
-                            self.runtime.release_active_remaps();
-                        }
-                        self.commit_config(ctx);
-                    }
-                }
-
-                ui.add_space(4.0);
-                if ui
-                    .checkbox(
-                        &mut self.config.auto_detect_games,
-                        "Auto-switch to Gaming Safe when a watched game is focused",
-                    )
-                    .changed()
-                {
-                    self.commit_config(ctx);
-                }
-
-                let fg = self
-                    .runtime
-                    .foreground_exe
-                    .read()
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
-                let auto_on = self.runtime.auto_game_detected.load(Ordering::Relaxed);
-                ui.label(format!(
-                    "Foreground Process: {} {}",
-                    if fg.is_empty() { "<unknown>" } else { &fg },
-                    if auto_on { "(Game Detected)" } else { "" }
-                ));
-
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.new_game_exe_input);
-                    if ui.button("Add Game .exe").clicked() {
-                        let cleaned = self.new_game_exe_input.trim().to_ascii_lowercase();
-                        if !cleaned.is_empty() {
-                            self.config.watched_game_exes.insert(cleaned);
-                            self.new_game_exe_input.clear();
-                            self.commit_config(ctx);
-                        }
-                    }
-                });
-
-                let mut remove_exe: Option<String> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("watched_games_scroll")
-                    .max_height(100.0)
-                    .show(ui, |ui| {
-                        for exe in &self.config.watched_game_exes {
-                            ui.horizontal(|ui| {
-                                ui.label(exe);
-                                if ui.small_button("x").clicked() {
-                                    remove_exe = Some(exe.clone());
-                                }
-                            });
-                        }
-                    });
-                if let Some(exe) = remove_exe {
-                    self.config.watched_game_exes.remove(&exe);
-                    self.commit_config(ctx);
-                }
-            });
-
-            // Right: Panic Kill-Switch & Administrator Elevation
-            cols[1].group(|ui| {
-                ui.strong("Emergency Panic Kill-Switch");
-                ui.label("Hardcoded & un-remappable safety shortcut:");
-                ui.colored_label(CORAL, "Press Left Ctrl + Left Alt + Backspace anytime");
-                ui.label("Immediately pauses all remapping, turns off Language Swap, and releases held keys.");
-
-                if self.runtime.panic_triggered.load(Ordering::Relaxed)
-                    && ui.button("Panic Active — Click to Resume Bindr").clicked()
-                {
-                    self.runtime.clear_panic();
-                }
-
-                ui.separator();
-
-                ui.strong("Windows Privileges (Admin vs Standard User)");
-                if self.is_admin {
-                    ui.colored_label(
-                        GOLD,
-                        "Running as Administrator: Can remap keys inside elevated apps & terminals.",
-                    );
+            Message::AutoDetectGamesToggled(on) => {
+                self.record();
+                self.config.auto_detect_games = on;
+                self.commit();
+            }
+            Message::NewGameExeChanged(value) => self.new_game_exe = value,
+            Message::AddGameExe => {
+                let mut exe = self.new_game_exe.trim().to_ascii_lowercase();
+                if exe.is_empty() {
+                    self.status = "Type a game executable name first, e.g. game.exe.".to_string();
                 } else {
-                    ui.colored_label(
-                        EMERALD,
-                        "Running as Standard User (Recommended): No UAC prompts and friendlier for anti-cheat games.",
-                    );
-                    ui.label("If you need remaps inside Run-as-Administrator apps, elevate on demand:");
-                    if ui.button("Restart Bindr as Administrator").clicked() {
-                        let _ = self.config.save();
-                        match relaunch_as_admin() {
-                            Ok(()) => std::process::exit(0),
-                            Err(err) => self.status_message = Some(err),
-                        }
+                    if !exe.ends_with(".exe") {
+                        exe.push_str(".exe");
                     }
+                    self.record();
+                    self.config.watched_game_exes.insert(exe.clone());
+                    self.commit();
+                    self.new_game_exe.clear();
+                    self.status = format!("Now watching {exe}.");
                 }
-
-                ui.separator();
-                ui.strong("Persistent Settings Storage");
-                ui.label(
-                    egui::RichText::new(format!(
-                        "All settings are saved to: {}",
-                        BindrConfig::options_txt_path().display()
-                    ))
-                    .small()
-                    .color(TEXT_MUTED),
-                );
-            });
-        });
+            }
+            Message::RemoveGameExe(exe) => {
+                self.record();
+                self.config.watched_game_exes.remove(&exe);
+                self.commit();
+            }
+            Message::RelaunchAsAdmin => match relaunch_as_admin() {
+                Ok(()) => {
+                    self.runtime.release_active_remaps();
+                    tray::remove_system_tray_icon();
+                    return iced::exit();
+                }
+                Err(err) => self.status = err,
+            },
+            Message::MinimizeToTrayToggled(on) => {
+                self.record();
+                self.config.minimize_to_tray = on;
+                self.commit();
+            }
+        }
+        Task::none()
     }
-}
 
-impl eframe::App for BindrApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_hook_captures(ctx);
-        self.poll_fn_check(ctx);
+    /// Applies `action` (or the default when `None`) to the selected key on the editing layer.
+    fn assign(&mut self, action: Option<RemapAction>) {
+        let layer = self.edit_layer();
+        let vk = self.selected_vk;
+        let summary = action
+            .as_ref()
+            .map(RemapAction::short_summary)
+            .unwrap_or_else(|| "Default".to_string());
+        self.record();
+        self.config.apply_layer_remap(layer, vk, action);
+        self.commit();
+        self.status = format!("{} → {summary} on {}.", self.key_name(vk), layer_name(layer));
+    }
 
-        if self.show_intro_splash {
-            self.draw_intro_splash(ctx);
+    fn add_shortcut(&mut self) {
+        let name = self.new_shortcut_name.trim().to_string();
+        let Some(trigger) = self.new_shortcut_trigger.clone() else {
+            self.status = "Record a trigger hotkey first.".to_string();
+            return;
+        };
+        if name.is_empty() {
+            self.status = "Give the shortcut a name first.".to_string();
             return;
         }
-
-        let modal_open = self.show_setup_modal;
-
-        egui::TopBottomPanel::top("bindr_top_bar").show(ctx, |ui| {
-            ui.add_enabled_ui(!modal_open, |ui| self.draw_top_bar(ui, ctx));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        self.record();
+        self.config.shortcuts.push(ShortcutBinding {
+            id: format!("custom_{stamp}"),
+            name: name.clone(),
+            trigger,
+            action: RemapAction::Media(self.new_shortcut_media),
+            enabled: true,
         });
+        self.commit();
+        self.new_shortcut_name.clear();
+        self.new_shortcut_trigger = None;
+        self.status = format!("Added shortcut \"{name}\".");
+    }
 
-        egui::TopBottomPanel::bottom("bindr_status_footer").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Panic Kill-Switch: Left Ctrl + Left Alt + Backspace",
-                    )
-                    .small()
-                    .weak(),
-                );
-                if let Some(msg) = &self.status_message {
-                    ui.separator();
-                    ui.label(egui::RichText::new(msg).small());
+    fn on_canvas_event(&mut self, event: KeyboardCanvasEvent) {
+        match event {
+            KeyboardCanvasEvent::SelectKey(vk) => self.selected_vk = vk,
+            KeyboardCanvasEvent::HoverKey(vk) => self.hovered_vk = vk,
+            KeyboardCanvasEvent::SwapKeys { src_vk, dst_vk } => {
+                let layer = self.edit_layer();
+                let before = self.config.clone();
+                if self.config.swap_layer_keys(self.layer_view, src_vk, dst_vk) {
+                    if self.step == OnboardingStep::Workspace {
+                        self.history.record_before_change(&before);
+                    }
+                    self.last_override_edit = None;
+                    self.selected_vk = dst_vk;
+                    self.commit();
+                    self.status = format!(
+                        "Swapped {} ⇄ {} on {}",
+                        self.key_name(src_vk),
+                        self.key_name(dst_vk),
+                        layer_name(layer)
+                    );
                 }
-            });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_enabled_ui(!modal_open, |ui| {
-                self.draw_visual_keyboard(ui);
-                ui.add_space(6.0);
-                self.draw_workspace_tabs(ui, ctx);
-            });
-        });
-
-        if modal_open {
-            self.draw_setup_modal(ctx);
+            }
         }
     }
-}
 
-/// Human-readable name for a Virtual Fn trigger key.
-fn fn_trigger_label(vk: u16) -> String {
-    match vk {
-        0 | VK_CAPITAL => "CapsLock".to_string(),
-        VK_RMENU => "Right Alt".to_string(),
-        VK_APPS => "Menu".to_string(),
-        VK_RCONTROL => "Right Ctrl".to_string(),
-        other => format!("Hardware Fn (VK 0x{other:02X})"),
+    // -----------------------------------------------------------------------
+    // View
+    // -----------------------------------------------------------------------
+
+    pub fn view(&self) -> El<'_> {
+        match self.step {
+            OnboardingStep::WelcomeCard => self.view_welcome(),
+            OnboardingStep::FnKeyCheck => self.view_fn_check(),
+            OnboardingStep::DesignChoice => self.view_design_choice(),
+            OnboardingStep::ReturningWelcome => self.view_returning(),
+            OnboardingStep::Workspace => self.view_workspace(),
+        }
+    }
+
+    // ---------------- Setup flow ----------------
+
+    fn view_welcome(&self) -> El<'_> {
+        let card = column![
+            image(self.logo.clone()).width(160.0).height(160.0),
+            txt("Bindr", 46.0, CREAM).font(BOLD),
+            txt(TAGLINE, 15.0, TEXT_MUTED)
+                .width(Length::Fill)
+                .align_x(Horizontal::Center),
+            Space::with_height(6.0),
+            button(txt("Get Started", 17.0, CREAM).font(SEMIBOLD))
+                .padding([12, 44])
+                .style(primary_button)
+                .on_press(Message::GetStarted),
+            txt(
+                "Step 1 of 3  •  Setup takes under a minute  •  Settings stay on this PC",
+                12.0,
+                with_alpha(TEXT_MUTED, 0.75)
+            ),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center);
+
+        backdrop(hero_card(card, 540.0))
+    }
+
+    fn view_fn_check(&self) -> El<'_> {
+        let mut body = Column::new().spacing(14).width(Length::Fill);
+
+        body = body.push(step_header(
+            "Step 2 of 3",
+            "Fn Key Check",
+            "Most 60% and laptop keyboards handle Fn inside their firmware, so Windows never sees it. \
+             Bindr checks whether yours reports Fn, and otherwise gives you a Tap-Hold Virtual Fn.",
+        ));
+
+        if let Some(started) = self.fn_check_started_at {
+            let remaining = FN_CHECK_WINDOW
+                .saturating_sub(started.elapsed())
+                .as_secs_f32();
+            let mut banner_body = column![txt(
+                format!("Press your physical Fn key now... ({remaining:.1}s)"),
+                18.0,
+                GOLD
+            )
+            .font(BOLD)]
+            .spacing(6);
+            banner_body = banner_body.push(match self.fn_check_rejected {
+                Some(vk) => txt(
+                    format!(
+                        "Ignored {} — that's a regular typing key. Press only the Fn key.",
+                        self.key_name(vk)
+                    ),
+                    13.0,
+                    AMBER,
+                ),
+                None => txt(
+                    "Letters, digits, Space and CapsLock are ignored, so only a real Fn key counts.",
+                    13.0,
+                    TEXT_MUTED,
+                ),
+            });
+            body = body.push(banner(banner_body, GOLD));
+        } else {
+            body = body.push(
+                row![
+                    button(txt("Test My Physical Fn Key (3s Check)", 15.0, CREAM).font(SEMIBOLD))
+                        .padding([12, 20])
+                        .style(primary_button)
+                        .on_press(Message::StartFnCheck),
+                    button(txt("My Keyboard Hides Fn (Use CapsLock)", 15.0, TEXT_BODY))
+                        .padding([12, 20])
+                        .style(secondary_button)
+                        .on_press(Message::FnHiddenUseCapsLock),
+                ]
+                .spacing(12)
+                .wrap(),
+            );
+        }
+
+        match self.fn_check_outcome {
+            Some(FnCheckOutcome::Detected(vk)) => {
+                body = body.push(banner(
+                    column![
+                        txt(
+                            format!("✓ Physical Fn key recognized (VK 0x{vk:02X})"),
+                            17.0,
+                            EMERALD
+                        )
+                        .font(BOLD),
+                        txt(
+                            "The dedicated Fn key is now enabled on your visual keyboard. Hold it to \
+                             reach the Fn layer: arrows, media keys, F1–F12 and navigation.",
+                            13.5,
+                            TEXT_BODY
+                        ),
+                    ]
+                    .spacing(6),
+                    EMERALD,
+                ));
+            }
+            Some(FnCheckOutcome::Hidden { timed_out }) => {
+                let headline = if timed_out {
+                    "No Fn key reached Windows — your keyboard hides it in firmware"
+                } else {
+                    "Using a Tap-Hold Virtual Fn instead of a hardware Fn key"
+                };
+                let trigger = trigger_name(fn_trigger_vk(&self.config));
+                body = body.push(banner(
+                    column![
+                        txt(headline, 17.0, LAVENDER).font(BOLD),
+                        txt(
+                            format!(
+                                "Bindr hid the dead Fn key from your visual keyboard and set up {trigger} \
+                                 as a Tap-Hold Virtual Fn: tap it for its normal action, hold it for the Fn layer."
+                            ),
+                            13.5,
+                            TEXT_BODY
+                        ),
+                        txt("Virtual Fn trigger", 12.0, TEXT_MUTED).font(SEMIBOLD),
+                        self.trigger_pills(false),
+                        styled_toggler(
+                            self.config.capslock_fn.has_hardware_fn,
+                            "Show hardware Fn key on visual keyboard",
+                            Message::ShowHardwareFnKey
+                        ),
+                    ]
+                    .spacing(8),
+                    LAVENDER,
+                ));
+            }
+            None => {}
+        }
+
+        let mut footer = Row::new().spacing(12).align_y(Alignment::Center);
+        if self.setup_from_workspace {
+            footer = footer.push(
+                button(txt("Cancel / Back to Workspace", 14.0, TEXT_BODY))
+                    .padding([11, 18])
+                    .style(secondary_button)
+                    .on_press(Message::CancelSetup),
+            );
+        }
+        footer = footer.push(horizontal_space()).push(
+            button(txt("Continue to Design Choice →", 15.0, CREAM).font(SEMIBOLD))
+                .padding([12, 24])
+                .style(primary_button)
+                .on_press(Message::ContinueToDesign),
+        );
+        body = body.push(Space::with_height(4.0)).push(footer);
+
+        backdrop(hero_card(body, 680.0))
+    }
+
+    fn view_design_choice(&self) -> El<'_> {
+        let cards = row![
+            self.design_card(
+                UiMode::Minimalistic,
+                "Low-Spec / Flat 2D",
+                "Ultra-clean flat 2D schematic with crisp 1px borders and zero idle keystroke animations."
+            ),
+            self.design_card(
+                UiMode::RichNative,
+                "Rich Native / 3D Amethyst",
+                "3D mechanical keycaps with raised bevels, live keypress travel, and amethyst illumination."
+            ),
+        ]
+        .spacing(18);
+
+        let mut footer = Row::new().spacing(12).align_y(Alignment::Center).push(
+            button(txt("← Back to Fn Check", 14.0, TEXT_BODY))
+                .padding([10, 16])
+                .style(secondary_button)
+                .on_press(Message::BackToFnCheck),
+        );
+        footer = footer.push(horizontal_space()).push(txt(
+            "You can switch designs anytime from the sidebar.",
+            12.5,
+            TEXT_MUTED,
+        ));
+
+        let body = column![
+            step_header(
+                "Step 3 of 3",
+                "Choose Your Design",
+                "Both designs edit the same layout. Pick the one that suits this PC."
+            ),
+            cards,
+            footer,
+        ]
+        .spacing(18);
+
+        backdrop(hero_card(body, 900.0))
+    }
+
+    fn design_card(
+        &self,
+        mode: UiMode,
+        badge_text: &'static str,
+        description: &'static str,
+    ) -> El<'_> {
+        let accent = if mode == UiMode::RichNative {
+            LAVENDER
+        } else {
+            TEXT_MUTED
+        };
+        let current = self.config.has_completed_setup && self.config.ui_mode == mode;
+        let preview: Canvas<MiniDesignPreviewProgram, Message> =
+            canvas(MiniDesignPreviewProgram::new(mode))
+                .width(Length::Fill)
+                .height(135.0);
+
+        let mut header = row![
+            txt(mode.short_label(), 22.0, CREAM).font(BOLD),
+            badge(badge_text, accent),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if current {
+            header = header.push(horizontal_space()).push(badge("Current", EMERALD));
+        }
+
+        let content = column![
+            header,
+            container(preview)
+                .width(Length::Fill)
+                .style(move |_| surface(INPUT_BG, SUBTLE_LINE, 10.0)),
+            txt(description, 13.5, TEXT_BODY).height(40.0),
+            button(
+                txt("Choose", 16.0, CREAM)
+                    .font(SEMIBOLD)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center)
+            )
+            .width(Length::Fill)
+            .padding([11, 16])
+            .style(primary_button)
+            .on_press(Message::ChooseDesign(mode)),
+        ]
+        .spacing(12);
+
+        container(content)
+            .padding(16)
+            .width(Length::FillPortion(1))
+            .style(move |_| {
+                let border = if current { AMETHYST } else { SUBTLE_LINE };
+                surface(CARD_ELEVATED, border, 14.0)
+            })
+            .into()
+    }
+
+    fn view_returning(&self) -> El<'_> {
+        let elapsed = self
+            .returning_started_at
+            .map(|start| start.elapsed().as_secs_f32())
+            .unwrap_or(1.0);
+        let fade = (elapsed / 0.35).clamp(0.0, 1.0);
+        let content = column![
+            image(self.logo.clone()).width(140.0).height(140.0),
+            txt("Bindr", 44.0, with_alpha(CREAM, fade)).font(BOLD),
+            txt(
+                format!(
+                    "Entering workspace ({} mode)...",
+                    self.config.ui_mode.short_label()
+                ),
+                15.0,
+                with_alpha(TEXT_MUTED, fade)
+            ),
+            txt("Click anywhere to skip", 11.5, with_alpha(TEXT_MUTED, 0.5 * fade)),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center);
+
+        mouse_area(
+            center(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| surface(PANEL_BG, PANEL_BG, 0.0)),
+        )
+        .on_press(Message::EnterWorkspace)
+        .into()
+    }
+
+    // ---------------- Workspace ----------------
+
+    fn view_workspace(&self) -> El<'_> {
+        let tab_content = match self.tab {
+            WorkspaceTab::Remap => self.view_remap_tab(),
+            WorkspaceTab::Shortcuts => self.view_shortcuts_tab(),
+            WorkspaceTab::Languages => self.view_languages_tab(),
+            WorkspaceTab::Safety => self.view_safety_tab(),
+        };
+
+        let main = column![
+            self.view_header(),
+            self.view_keyboard(),
+            self.view_key_status_strip(),
+            scrollable(container(tab_content).padding(iced::Padding {
+                right: 14.0,
+                ..iced::Padding::ZERO
+            }))
+            .height(Length::Fill),
+        ]
+        .spacing(12);
+
+        let divider = container(Space::new(1.0, Length::Fill))
+            .style(|_| surface(SUBTLE_LINE, SUBTLE_LINE, 0.0));
+
+        row![
+            self.view_sidebar(),
+            divider,
+            container(main)
+                .padding(WORKSPACE_PADDING)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| surface(WINDOW_BG, WINDOW_BG, 0.0)),
+        ]
+        .into()
+    }
+
+    fn view_sidebar(&self) -> El<'_> {
+        let privilege = if self.is_admin {
+            badge("Admin", GOLD)
+        } else {
+            badge("Standard", EMERALD)
+        };
+        let brand = row![
+            image(self.app_icon.clone()).width(36.0).height(36.0),
+            column![
+                txt("BINDR", 19.0, CREAM).font(BOLD),
+                txt(format!("v{}", env!("CARGO_PKG_VERSION")), 11.0, TEXT_MUTED),
+            ]
+            .spacing(0),
+            horizontal_space(),
+            privilege,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let mode_switch = container(
+            row(
+                [UiMode::Minimalistic, UiMode::RichNative].map(|mode| {
+                    let active = self.config.ui_mode == mode;
+                    button(
+                        txt(mode.short_label(), 13.0, if active { CREAM } else { TEXT_MUTED })
+                            .font(SEMIBOLD)
+                            .width(Length::Fill)
+                            .align_x(Horizontal::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(segment_button(active))
+                    .on_press(Message::SetUiMode(mode))
+                    .into()
+                }),
+            )
+            .spacing(4),
+        )
+        .padding(4)
+        .style(|_| surface(INPUT_BG, SUBTLE_LINE, 10.0));
+
+        let nav = Column::with_children(WorkspaceTab::ALL.map(|tab| {
+            let active = self.tab == tab;
+            let color = if active { CREAM } else { TEXT_MUTED };
+            button(
+                row![
+                    txt(tab.glyph(), 15.0, if active { LAVENDER } else { TEXT_MUTED })
+                        .width(22.0),
+                    txt(tab.label(), 14.5, color).font(SEMIBOLD),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(nav_button(active))
+            .on_press(Message::SelectTab(tab))
+            .into()
+        }))
+        .spacing(4);
+
+        let utilities = column![
+            section_label("UTILITIES"),
+            button(txt("Setup / Fn Check", 13.5, TEXT_BODY))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(secondary_button)
+                .on_press(Message::OpenSetup),
+            button(txt("Minimize to Tray", 13.5, TEXT_BODY))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(secondary_button)
+                .on_press(Message::MinimizeToTray),
+        ]
+        .spacing(6);
+
+        let content = column![
+            brand,
+            mode_switch,
+            section_label("WORKSPACE"),
+            nav,
+            utilities,
+            vertical_space(),
+            self.view_engine_card(),
+        ]
+        .spacing(14);
+
+        container(content)
+            .width(SIDEBAR_WIDTH)
+            .height(Length::Fill)
+            .padding(16)
+            .style(|_| surface(PANEL_BG, PANEL_BG, 0.0))
+            .into()
+    }
+
+    fn view_engine_card(&self) -> El<'_> {
+        let rt = &self.runtime;
+        let panic = rt.panic_triggered.load(Ordering::Relaxed);
+        let paused = rt.paused_by_user.load(Ordering::Relaxed);
+        let game = rt.effective_game_mode();
+        let (status_label, status_color) = if panic {
+            ("● PAUSED (PANIC)", CORAL)
+        } else if paused || game == GameModeBehavior::FullPause {
+            ("● PAUSED", AMBER)
+        } else if game == GameModeBehavior::GamingSafe {
+            ("● GAMING SAFE", CORAL)
+        } else {
+            ("● ACTIVE", EMERALD)
+        };
+
+        let lang_on = rt.language_swap_active.load(Ordering::Relaxed);
+        let (lang_label, lang_color) = match (self.active_pack(), lang_on) {
+            (Some(pack), true) => (
+                format!("LANG: {} ({}) ON", pack.native_name, pack.badge),
+                LAVENDER,
+            ),
+            (Some(pack), false) => (format!("LANG: {} OFF", pack.badge), TEXT_MUTED),
+            (None, true) => ("LANG: ON".to_string(), LAVENDER),
+            (None, false) => ("LANG: OFF".to_string(), TEXT_MUTED),
+        };
+
+        let (engine_label, engine_style): (&str, ButtonStyle) = if panic {
+            ("Clear Panic & Resume", danger_button)
+        } else if paused {
+            ("Resume Engine", primary_button)
+        } else {
+            ("Pause Engine", secondary_button)
+        };
+
+        let events = rt.total_remaps_fired.load(Ordering::Relaxed);
+        let content = column![
+            row![
+                txt("ENGINE", 11.0, TEXT_MUTED).font(SEMIBOLD),
+                horizontal_space(),
+                badge(status_label, status_color),
+            ]
+            .align_y(Alignment::Center),
+            button(txt(lang_label, 12.5, lang_color).font(SEMIBOLD))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(segment_button(lang_on))
+                .on_press(Message::SetLanguageSwap(!lang_on)),
+            button(
+                txt(engine_label, 13.0, CREAM)
+                    .font(SEMIBOLD)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center)
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(engine_style)
+            .on_press(Message::TogglePause),
+            txt(format!("Events: {events}"), 12.0, TEXT_MUTED),
+        ]
+        .spacing(8);
+
+        container(content)
+            .padding(12)
+            .width(Length::Fill)
+            .style(|_| surface(CARD_BG, SUBTLE_LINE, 12.0))
+            .into()
+    }
+
+    fn view_header(&self) -> El<'_> {
+        let detect: El<'_> = if self.detect_pending {
+            button(txt("Press any key...", 13.5, PANEL_BG).font(BOLD))
+                .padding([8, 14])
+                .style(gold_button)
+                .on_press(Message::DetectPhysicalKey)
+                .into()
+        } else {
+            button(txt("Detect Physical Key", 13.5, TEXT_BODY))
+                .padding([8, 14])
+                .style(secondary_button)
+                .on_press(Message::DetectPhysicalKey)
+                .into()
+        };
+        let undo_label = match self.history.undo_len() {
+            0 => "Undo".to_string(),
+            n => format!("Undo ({n})"),
+        };
+        let redo_label = match self.history.redo_len() {
+            0 => "Redo".to_string(),
+            n => format!("Redo ({n})"),
+        };
+
+        let top = row![
+            labeled(
+                "Size",
+                tooltip(
+                    pick_list(
+                        &KeyboardSize::ALL[..],
+                        Some(self.config.keyboard_size),
+                        Message::SizeChanged
+                    )
+                    .width(240.0)
+                    .padding([7, 10]),
+                    container(txt(self.config.keyboard_size.description(), 12.5, TEXT_BODY))
+                        .padding([6, 10])
+                        .style(|_| surface(CARD_ELEVATED, SUBTLE_LINE, 8.0)),
+                    tooltip::Position::Bottom,
+                )
+                .into()
+            ),
+            labeled(
+                "Layout",
+                pick_list(
+                    &KeyboardLayoutKind::ALL[..],
+                    Some(self.config.keyboard_layout),
+                    Message::LayoutChanged
+                )
+                .width(210.0)
+                .padding([7, 10])
+                .into()
+            ),
+            horizontal_space(),
+            detect,
+            button(txt(undo_label, 13.5, TEXT_BODY))
+                .padding([8, 14])
+                .style(secondary_button)
+                .on_press_maybe(self.history.can_undo().then_some(Message::Undo)),
+            button(txt(redo_label, 13.5, TEXT_BODY))
+                .padding([8, 14])
+                .style(secondary_button)
+                .on_press_maybe(self.history.can_redo().then_some(Message::Redo)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let layers = [
+            (LayerView::Base, LayerView::Base.label().to_string()),
+            (LayerView::FnCapsLock, self.fn_layer_label()),
+            (
+                LayerView::LanguagePreview,
+                LayerView::LanguagePreview.label().to_string(),
+            ),
+        ];
+        let layer_pills = container(
+            row(layers.map(|(layer, label)| {
+                let active = self.layer_view == layer;
+                button(txt(label, 13.0, if active { CREAM } else { TEXT_MUTED }).font(SEMIBOLD))
+                    .padding([6, 14])
+                    .style(segment_button(active))
+                    .on_press(Message::SetLayerView(layer))
+                    .into()
+            }))
+            .spacing(4),
+        )
+        .padding(4)
+        .style(|_| surface(INPUT_BG, SUBTLE_LINE, 10.0));
+
+        let bottom = row![
+            layer_pills,
+            horizontal_space(),
+            txt(&self.status, 12.5, TEXT_MUTED),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        column![top, bottom].spacing(10).into()
+    }
+
+    fn view_keyboard(&self) -> El<'_> {
+        let program = KeyboardCanvasProgram::new(
+            &self.config,
+            &self.held_keys,
+            self.layer_view,
+            self.selected_vk,
+            self.fn_held,
+            &self.config.active_language_id,
+        );
+        let available =
+            (self.window_size.width - SIDEBAR_WIDTH - 1.0 - WORKSPACE_PADDING * 2.0).max(320.0);
+        let height = program
+            .preferred_size(available)
+            .height
+            .min(self.window_size.height * 0.40)
+            .max(150.0);
+        Element::from(canvas(program).width(Length::Fill).height(height))
+            .map(Message::CanvasEvent)
+    }
+
+    fn view_key_status_strip(&self) -> El<'_> {
+        let vk = self.hovered_vk.unwrap_or(self.selected_vk);
+        let summary = key_overlay_summary(&self.config, vk, &self.config.active_language_id);
+        let lang_badge = self
+            .active_pack()
+            .map(|pack| pack.badge.clone())
+            .unwrap_or_else(|| "--".to_string());
+
+        let item = |label: String, value: String, color: Color| -> El<'_> {
+            row![
+                txt(label, 12.5, TEXT_MUTED),
+                txt(value, 12.5, color).font(SEMIBOLD)
+            ]
+            .spacing(5)
+            .into()
+        };
+
+        let content = row![
+            item(
+                "Key:".to_string(),
+                format!("{} (0x{:02X})", summary.key_name, summary.vk),
+                CREAM
+            ),
+            item(
+                "Base:".to_string(),
+                summary.base.unwrap_or_else(|| "Default".to_string()),
+                LAVENDER
+            ),
+            item(
+                "Fn Layer:".to_string(),
+                summary.fn_layer.unwrap_or_else(|| "None".to_string()),
+                if summary.is_fn_key { GOLD } else { AMBER }
+            ),
+            item(
+                format!("Language ({lang_badge}):"),
+                summary.language.unwrap_or_else(|| "-".to_string()),
+                LILAC
+            ),
+            horizontal_space(),
+            txt(
+                "Click any key to select • Drag a key onto another key to swap",
+                12.0,
+                with_alpha(TEXT_MUTED, 0.8)
+            ),
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center);
+
+        container(content)
+            .padding([9, 14])
+            .width(Length::Fill)
+            .style(|_| surface(SECTION_BG, SUBTLE_LINE, 10.0))
+            .into()
+    }
+
+    // ---------------- Remap tab ----------------
+
+    fn view_remap_tab(&self) -> El<'_> {
+        column![
+            self.view_inspector(),
+            self.view_fn_bar(),
+            self.view_palette()
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_inspector(&self) -> El<'_> {
+        let vk = self.selected_vk;
+        let layer = self.edit_layer();
+        let binding: El<'_> = match self.current_binding() {
+            Some(action) => badge(action.short_summary(), EMERALD),
+            None if layer == LayerView::FnCapsLock && is_fn_key(&self.config, vk) => {
+                badge("Fn trigger", GOLD)
+            }
+            None if layer == LayerView::FnCapsLock => badge("Unbound", TEXT_MUTED),
+            None => badge("Default", TEXT_MUTED),
+        };
+
+        let targets = [
+            (LayerView::Base, "Base Layer".to_string()),
+            (LayerView::FnCapsLock, self.fn_layer_label()),
+        ];
+        let target_pills = row(targets.map(|(target, label)| {
+            let active = layer == target;
+            button(txt(label, 12.5, if active { CREAM } else { TEXT_MUTED }).font(SEMIBOLD))
+                .padding([6, 12])
+                .style(segment_button(active))
+                .on_press(Message::SetLayerView(target))
+                .into()
+        }))
+        .spacing(4);
+
+        let content = row![
+            column![
+                txt("SELECTED KEY", 11.0, TEXT_MUTED).font(SEMIBOLD),
+                txt(
+                    format!("Selected Key: {} (VK 0x{vk:02X})", self.key_name(vk)),
+                    16.0,
+                    CREAM
+                )
+                .font(BOLD),
+            ]
+            .spacing(3),
+            horizontal_space(),
+            column![
+                txt("EDITING", 11.0, TEXT_MUTED).font(SEMIBOLD),
+                target_pills
+            ]
+            .spacing(4),
+            column![txt("BINDING", 11.0, TEXT_MUTED).font(SEMIBOLD), binding].spacing(6),
+            button(txt("Reset Key to Default", 13.0, CORAL))
+                .padding([8, 12])
+                .style(danger_button)
+                .on_press(Message::ResetSelectedKey),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        container(content)
+            .padding(14)
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
+    }
+
+    /// Selector pills for the Virtual Fn trigger key (optionally offering Hardware Fn).
+    fn trigger_pills(&self, include_hardware: bool) -> El<'_> {
+        let current = fn_trigger_vk(&self.config);
+        let mut options: Vec<(u16, &str)> = VIRTUAL_FN_TRIGGERS.to_vec();
+        if include_hardware {
+            options.push((VK_HARDWARE_FN, "Hardware Fn"));
+        }
+        row(options.into_iter().map(|(vk, label)| {
+            pill(label, current == vk, GOLD, Message::SetFnTrigger(vk))
+        }))
+        .spacing(6)
+        .wrap()
+        .into()
+    }
+
+    fn view_fn_bar(&self) -> El<'_> {
+        let fn_cfg = &self.config.capslock_fn;
+        let trigger_vk = fn_trigger_vk(&self.config);
+        let trigger = trigger_name(trigger_vk);
+        let default_tap_label = format!("Normal {trigger}");
+        let tap_options = [
+            (default_tap_label, RemapAction::Key(trigger_vk)),
+            ("Esc (60% Fav)".to_string(), RemapAction::Key(VK_ESCAPE)),
+            (
+                "Play/Pause".to_string(),
+                RemapAction::Media(MediaAction::PlayPause),
+            ),
+            ("Lang Toggle".to_string(), RemapAction::ToggleLanguageSwap),
+            ("Disabled".to_string(), RemapAction::Disabled),
+        ];
+        let tap_pills = row(tap_options.into_iter().map(|(label, action)| {
+            let active = fn_cfg.tap_action == action;
+            pill(label, active, LAVENDER, Message::SetTapAction(action))
+        }))
+        .spacing(6)
+        .wrap();
+
+        let content = column![
+            row![
+                column![
+                    txt("60% VIRTUAL FN", 11.0, GOLD).font(SEMIBOLD),
+                    styled_toggler(
+                        fn_cfg.enabled,
+                        format!("Hold {trigger} as Virtual Fn Layer"),
+                        Message::SetFnEnabled
+                    ),
+                ]
+                .spacing(6),
+                horizontal_space(),
+                button(txt("Apply 60% Survival Preset", 13.5, CREAM).font(SEMIBOLD))
+                    .padding([9, 14])
+                    .style(primary_button)
+                    .on_press(Message::ApplySurvivalPreset),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    txt(format!("Quick tap {trigger}"), 12.0, TEXT_MUTED),
+                    tap_pills
+                ]
+                .spacing(6)
+                .width(Length::FillPortion(1)),
+                column![
+                    txt("Virtual Fn trigger", 12.0, TEXT_MUTED),
+                    self.trigger_pills(true),
+                    styled_toggler(
+                        fn_cfg.has_hardware_fn,
+                        "Show Fn key on keyboard",
+                        Message::ShowHardwareFnKey
+                    ),
+                ]
+                .spacing(6)
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(18),
+        ]
+        .spacing(12);
+
+        container(content)
+            .padding(14)
+            .width(Length::Fill)
+            .style(|_| surface(CARD_BG, with_alpha(GOLD, 0.35), 12.0))
+            .into()
+    }
+
+    fn palette_tiles(&self, category: PaletteCategory) -> Vec<(String, RemapAction, Color)> {
+        match category {
+            PaletteCategory::Media => {
+                let mut tiles: Vec<_> = MediaAction::ALL
+                    .iter()
+                    .map(|m| {
+                        (
+                            media_tile_label(*m).to_string(),
+                            RemapAction::Media(*m),
+                            EMERALD,
+                        )
+                    })
+                    .collect();
+                tiles.push((
+                    "Toggle Language Swap".to_string(),
+                    RemapAction::ToggleLanguageSwap,
+                    LILAC,
+                ));
+                tiles.push((
+                    "Cycle Language".to_string(),
+                    RemapAction::CycleLanguage,
+                    LILAC,
+                ));
+                tiles
+            }
+            PaletteCategory::Navigation => key_tiles(&[
+                (VK_UP, "Up"),
+                (VK_LEFT, "Left"),
+                (VK_DOWN, "Down"),
+                (VK_RIGHT, "Right"),
+                (VK_HOME, "Home"),
+                (VK_END, "End"),
+                (VK_PRIOR, "Page Up"),
+                (VK_NEXT, "Page Down"),
+                (VK_INSERT, "Insert"),
+                (VK_DELETE, "Delete"),
+                (VK_SNAPSHOT, "Print Screen"),
+                (VK_SCROLL, "Scroll Lock"),
+                (VK_PAUSE, "Pause"),
+            ]),
+            PaletteCategory::FunctionKeys => {
+                let mut tiles = key_tiles(&[(VK_ESCAPE, "Esc")]);
+                tiles.extend((0..12u16).map(|i| {
+                    (
+                        format!("F{}", i + 1),
+                        RemapAction::Key(VK_F1 + i),
+                        LAVENDER,
+                    )
+                }));
+                tiles
+            }
+            PaletteCategory::Modifiers => key_tiles(&[
+                (VK_CAPITAL, "CapsLock"),
+                (VK_TAB, "Tab"),
+                (VK_RETURN, "Enter"),
+                (VK_BACK, "Backspace"),
+                (VK_SPACE, "Spacebar"),
+                (VK_LSHIFT, "Left Shift"),
+                (VK_RSHIFT, "Right Shift"),
+                (VK_LCONTROL, "Left Ctrl"),
+                (VK_RCONTROL, "Right Ctrl"),
+                (VK_LMENU, "Left Alt"),
+                (VK_RMENU, "Right Alt"),
+                (VK_LWIN, "Left Win"),
+                (VK_RWIN, "Right Win"),
+                (VK_APPS, "Menu / App"),
+                (VK_HARDWARE_FN, "Hardware Fn"),
+            ]),
+            PaletteCategory::Alphas => {
+                let mut tiles: Vec<_> = (VK_A..=VK_Z)
+                    .chain(VK_1..=VK_9)
+                    .chain(std::iter::once(VK_0))
+                    .map(|vk| {
+                        (
+                            char::from(vk as u8).to_string(),
+                            RemapAction::Key(vk),
+                            LAVENDER,
+                        )
+                    })
+                    .collect();
+                tiles.extend(key_tiles(&[
+                    (VK_OEM_3, "` ~"),
+                    (VK_OEM_MINUS, "- _"),
+                    (VK_OEM_PLUS, "= +"),
+                    (VK_OEM_4, "[ {"),
+                    (VK_OEM_6, "] }"),
+                    (VK_OEM_5, "\\ |"),
+                    (VK_OEM_1, "; :"),
+                    (VK_OEM_7, "' \""),
+                    (VK_OEM_COMMA, ", <"),
+                    (VK_OEM_PERIOD, ". >"),
+                    (VK_OEM_2, "/ ?"),
+                    (VK_OEM_102, "ISO \\"),
+                ]));
+                tiles
+            }
+            PaletteCategory::Chords => [
+                ("Copy (Ctrl+C)", chord(true, false, false, false, VK_C)),
+                ("Paste (Ctrl+V)", chord(true, false, false, false, VK_V)),
+                ("Cut (Ctrl+X)", chord(true, false, false, false, VK_X)),
+                ("Undo (Ctrl+Z)", chord(true, false, false, false, VK_Z)),
+                ("Redo (Ctrl+Y)", chord(true, false, false, false, VK_Y)),
+                ("Select All (Ctrl+A)", chord(true, false, false, false, VK_A)),
+                ("Task View (Win+Tab)", chord(false, false, false, true, VK_TAB)),
+                (
+                    "Screenshot (Win+Shift+S)",
+                    chord(false, false, true, true, VK_S),
+                ),
+                ("Lock PC (Win+L)", chord(false, false, false, true, VK_L)),
+            ]
+            .into_iter()
+            .map(|(label, action)| (label.to_string(), action, AMBER))
+            .collect(),
+        }
+    }
+
+    fn tile_grid(&self, tiles: Vec<(String, RemapAction, Color)>) -> El<'_> {
+        let current = self.current_binding();
+        row(tiles.into_iter().map(|(label, action, accent)| {
+            let selected = current == Some(&action)
+                || (current.is_none() && action == RemapAction::Key(self.selected_vk));
+            button(txt(label, 13.0, if selected { CREAM } else { TEXT_BODY }).font(SEMIBOLD))
+                .padding([9, 14])
+                .style(tile_button(selected, accent))
+                .on_press(Message::AssignAction(action))
+                .into()
+        }))
+        .spacing(8)
+        .wrap()
+        .into()
+    }
+
+    fn view_palette(&self) -> El<'_> {
+        let category_tabs = row(PaletteCategory::ALL.map(|category| {
+            let active = self.palette_category == category;
+            button(
+                txt(category.label(), 13.0, if active { CREAM } else { TEXT_MUTED }).font(SEMIBOLD),
+            )
+            .padding([7, 12])
+            .style(segment_button(active))
+            .on_press(Message::SelectPaletteCategory(category))
+            .into()
+        }))
+        .spacing(6)
+        .wrap();
+
+        let target = format!(
+            "Click a tile to assign it to {} on the {}. Changes apply and save instantly.",
+            self.key_name(self.selected_vk),
+            layer_name(self.edit_layer())
+        );
+
+        let mut body = column![
+            row![
+                txt("KEY PALETTE", 11.0, LAVENDER).font(SEMIBOLD),
+                horizontal_space(),
+                txt(target, 12.0, TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+            category_tabs,
+            self.tile_grid(self.palette_tiles(self.palette_category)),
+        ]
+        .spacing(12);
+
+        if self.palette_category == PaletteCategory::Chords {
+            body = body
+                .push(self.view_chord_builder())
+                .push(self.view_text_macro())
+                .push(self.view_disable_row());
+        }
+
+        container(body)
+            .padding(14)
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
+    }
+
+    fn view_chord_builder(&self) -> El<'_> {
+        let d = &self.chord_draft;
+        let mods = [
+            (ChordModifier::Ctrl, "Ctrl", d.ctrl),
+            (ChordModifier::Alt, "Alt", d.alt),
+            (ChordModifier::Shift, "Shift", d.shift),
+            (ChordModifier::Win, "Win", d.win),
+        ];
+        let mut content = Row::new().spacing(8).align_y(Alignment::Center).push(
+            txt("Custom Chord", 13.0, TEXT_MUTED)
+                .font(SEMIBOLD)
+                .width(110.0),
+        );
+        for (modifier, label, on) in mods {
+            content = content.push(pill(
+                label,
+                on,
+                AMBER,
+                Message::ToggleChordModifier(modifier),
+            ));
+        }
+        content = content
+            .push(txt("+", 14.0, TEXT_MUTED))
+            .push(
+                pick_list(
+                    &self.key_choices[..],
+                    self.chord_draft.key,
+                    Message::ChordKeyPicked,
+                )
+                .placeholder("Key…")
+                .width(170.0)
+                .padding([6, 10]),
+            )
+            .push(horizontal_space())
+            .push(
+                button(txt("Assign Custom Chord", 13.0, CREAM).font(SEMIBOLD))
+                    .padding([8, 14])
+                    .style(primary_button)
+                    .on_press(Message::AssignCustomChord),
+            );
+        sub_panel(content.into())
+    }
+
+    fn view_text_macro(&self) -> El<'_> {
+        let content = row![
+            txt("Text Macro", 13.0, TEXT_MUTED)
+                .font(SEMIBOLD)
+                .width(110.0),
+            text_input("Any Unicode text, e.g. ¯\\_(ツ)_/¯ or your email", &self.text_macro)
+                .on_input(Message::TextMacroChanged)
+                .on_submit(Message::AssignTextMacro)
+                .padding([7, 10])
+                .width(Length::Fill),
+            button(txt("Assign Text Macro", 13.0, CREAM).font(SEMIBOLD))
+                .padding([8, 14])
+                .style(primary_button)
+                .on_press(Message::AssignTextMacro),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        sub_panel(content.into())
+    }
+
+    fn view_disable_row(&self) -> El<'_> {
+        let disabled = self.current_binding() == Some(&RemapAction::Disabled);
+        let unmodified = self.current_binding().is_none();
+        let content = row![
+            button(txt("Disable Key (Block Input)", 13.0, CORAL).font(SEMIBOLD))
+                .padding([9, 14])
+                .style(tile_button(disabled, CORAL))
+                .on_press(Message::AssignAction(RemapAction::Disabled)),
+            button(txt("Unmodified / Reset Key", 13.0, TEXT_BODY).font(SEMIBOLD))
+                .padding([9, 14])
+                .style(tile_button(unmodified, LAVENDER))
+                .on_press(Message::ResetSelectedKey),
+        ]
+        .spacing(8);
+        sub_panel(content.into())
+    }
+
+    // ---------------- Media & Shortcuts tab ----------------
+
+    fn view_shortcuts_tab(&self) -> El<'_> {
+        let media_bar = card(
+            column![
+                section_heading(
+                    "Live Media Test",
+                    "Send OS media keys right now to check Spotify, browsers and system volume respond."
+                ),
+                row(MediaAction::ALL.map(|media| {
+                    button(txt(media_tile_label(media), 13.0, TEXT_BODY).font(SEMIBOLD))
+                        .padding([8, 12])
+                        .style(tile_button(false, EMERALD))
+                        .on_press(Message::TestMedia(media))
+                        .into()
+                }))
+                .spacing(8)
+                .wrap(),
+            ]
+            .spacing(10),
+        );
+
+        let mut list = Column::new().spacing(8);
+        if self.config.shortcuts.is_empty() {
+            list = list.push(txt(
+                "No global shortcuts yet. Add one below.",
+                13.0,
+                TEXT_MUTED,
+            ));
+        }
+        for (index, shortcut) in self.config.shortcuts.iter().enumerate() {
+            let action_badge = match &shortcut.action {
+                RemapAction::Media(media) => media.label().to_string(),
+                other => other.short_summary(),
+            };
+            let row_content = row![
+                toggler(shortcut.enabled)
+                    .on_toggle(move |on| Message::ShortcutToggled(index, on))
+                    .size(20.0)
+                    .style(toggler_style),
+                txt(
+                    &shortcut.name,
+                    14.0,
+                    if shortcut.enabled { CREAM } else { TEXT_MUTED }
+                )
+                .font(SEMIBOLD)
+                .width(Length::Fill),
+                badge(format!("[{}]", shortcut.trigger.display()), LAVENDER),
+                txt("→", 14.0, TEXT_MUTED),
+                badge(action_badge, EMERALD),
+                button(txt("Remove", 12.5, CORAL))
+                    .padding([6, 12])
+                    .style(danger_button)
+                    .on_press(Message::RemoveShortcut(index)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            list = list.push(
+                container(row_content)
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(|_| surface(CARD_ELEVATED, SUBTLE_LINE, 10.0)),
+            );
+        }
+        let shortcuts = card(
+            column![
+                section_heading(
+                    "Active Global Shortcuts",
+                    "Work in every app. Changes are saved instantly and can be undone."
+                ),
+                list,
+            ]
+            .spacing(10),
+        );
+
+        let recording = self.recording == Some(HotkeyTarget::NewShortcut);
+        let record_label = if recording {
+            "Press a key combination…".to_string()
+        } else {
+            match &self.new_shortcut_trigger {
+                Some(chord) => format!("Trigger: [{}] (re-record)", chord.display()),
+                None => "Record Trigger Hotkey".to_string(),
+            }
+        };
+        let can_add =
+            !self.new_shortcut_name.trim().is_empty() && self.new_shortcut_trigger.is_some();
+        let add_card = card(
+            column![
+                section_heading(
+                    "Add New Global Shortcut",
+                    "Name it, record the key combination, then pick the media action it fires."
+                ),
+                row![
+                    text_input("Shortcut name, e.g. Spotify Volume Up", &self.new_shortcut_name)
+                        .on_input(Message::NewShortcutNameChanged)
+                        .padding([8, 10])
+                        .width(Length::FillPortion(3)),
+                    record_button(record_label, recording, HotkeyTarget::NewShortcut),
+                    pick_list(
+                        &MediaAction::ALL[..],
+                        Some(self.new_shortcut_media),
+                        Message::NewShortcutMediaPicked
+                    )
+                    .padding([8, 10])
+                    .width(Length::FillPortion(2)),
+                    button(txt("Add Shortcut", 13.5, CREAM).font(SEMIBOLD))
+                        .padding([9, 16])
+                        .style(primary_button)
+                        .on_press_maybe(can_add.then_some(Message::AddShortcut)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        );
+
+        column![media_bar, shortcuts, add_card].spacing(14).into()
+    }
+
+    // ---------------- Language Swap tab ----------------
+
+    fn view_languages_tab(&self) -> El<'_> {
+        let swap_on = self.runtime.language_swap_active.load(Ordering::Relaxed);
+        let hotkey_card = |title: &'static str,
+                           chord: &HotkeyChord,
+                           target: HotkeyTarget|
+         -> El<'_> {
+            let recording = self.recording == Some(target);
+            let label = if recording {
+                "Press keys…".to_string()
+            } else {
+                "Record".to_string()
+            };
+            container(
+                row![
+                    column![
+                        txt(title, 11.5, TEXT_MUTED).font(SEMIBOLD),
+                        txt(format!("[{}]", chord.display()), 14.0, LAVENDER).font(BOLD),
+                    ]
+                    .spacing(2),
+                    horizontal_space(),
+                    record_button(label, recording, target),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::FillPortion(1))
+            .style(|_| surface(CARD_ELEVATED, SUBTLE_LINE, 10.0))
+            .into()
+        };
+
+        let top = card(
+            row![
+                container(styled_toggler(
+                    swap_on,
+                    "Zero-Install Language Swap Active",
+                    Message::SetLanguageSwap
+                ))
+                .width(Length::FillPortion(1)),
+                hotkey_card(
+                    "TOGGLE HOTKEY",
+                    &self.config.language_toggle_hotkey,
+                    HotkeyTarget::LanguageToggle
+                ),
+                hotkey_card(
+                    "CYCLE LANGUAGE HOTKEY",
+                    &self.config.language_cycle_hotkey,
+                    HotkeyTarget::LanguageCycle
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+
+        let mut packs = Column::new().spacing(8).push(section_heading(
+            "Language Packs",
+            "Toggle which packs the cycle hotkey visits. Click a pack to make it active.",
+        ));
+        for pack in &self.packs {
+            let active = pack.id == self.config.active_language_id;
+            let included = self.config.enabled_languages.contains(&pack.id);
+            let id_toggle = pack.id.clone();
+            let entry = button(
+                row![
+                    txt(&pack.native_name, 17.0, if active { CREAM } else { TEXT_BODY })
+                        .font(BOLD),
+                    txt(&pack.name, 12.5, TEXT_MUTED),
+                    horizontal_space(),
+                    badge(pack.badge.as_str(), if active { GOLD } else { LILAC }),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(tile_button(active, LILAC))
+            .on_press(Message::ActivateLanguage(pack.id.clone()));
+            packs = packs.push(
+                row![
+                    toggler(included)
+                        .on_toggle(move |on| Message::LanguageCycleToggled(id_toggle.clone(), on))
+                        .size(20.0)
+                        .style(toggler_style),
+                    entry,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        let right: El<'_> = match self.active_pack() {
+            Some(pack) => self.view_language_details(pack, swap_on),
+            None => card(txt(
+                "Pick a language pack on the left to preview and customize it.",
+                13.5,
+                TEXT_MUTED,
+            )),
+        };
+
+        column![
+            top,
+            row![
+                container(card(packs)).width(Length::FillPortion(2)),
+                container(right).width(Length::FillPortion(3)),
+            ]
+            .spacing(14),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_language_details<'a>(&'a self, pack: &'a LanguagePack, swap_on: bool) -> El<'a> {
+        let details = column![
+            row![
+                txt(&pack.native_name, 26.0, CREAM).font(BOLD),
+                badge(pack.badge.as_str(), GOLD),
+                horizontal_space(),
+                badge(
+                    if swap_on { "Swap ON" } else { "Swap OFF" },
+                    if swap_on { EMERALD } else { TEXT_MUTED }
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            txt(format!("{} — {}", pack.name, pack.description), 13.0, TEXT_MUTED),
+        ]
+        .spacing(6);
+
+        let hint = if swap_on {
+            "Type below: Bindr turns your keystrokes into this script with no OS keyboard install."
+        } else {
+            "Turn Language Swap on (toggle above or its hotkey), then type below to try it."
+        };
+        let typing = column![
+            txt("LIVE TYPING TEST", 11.0, LAVENDER).font(SEMIBOLD),
+            text_input("Start typing to test the language swap…", &self.typing_test)
+                .on_input(Message::TypingTestChanged)
+                .size(18.0)
+                .padding([10, 12]),
+            txt(hint, 12.0, TEXT_MUTED),
+        ]
+        .spacing(6);
+
+        let overrides = self.config.custom_language_overrides.get(&pack.id);
+        let mut list = Column::new().spacing(6);
+        for (vk, default_out) in &pack.unshifted {
+            let vk = *vk;
+            let value = overrides
+                .and_then(|map| map.get(&vk))
+                .map(String::as_str)
+                .unwrap_or("");
+            list = list.push(
+                row![
+                    txt(self.key_name(vk), 13.0, TEXT_BODY)
+                        .font(SEMIBOLD)
+                        .width(110.0),
+                    txt(default_out, 15.0, LILAC).width(60.0),
+                    txt("→", 13.0, TEXT_MUTED),
+                    text_input(default_out, value)
+                        .on_input(move |s| Message::LanguageOverrideChanged(vk, s))
+                        .padding([5, 8])
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        let custom = column![
+            row![
+                txt("CUSTOM KEY OVERRIDES", 11.0, LAVENDER).font(SEMIBOLD),
+                horizontal_space(),
+                txt("Leave a field empty to keep the default", 11.5, TEXT_MUTED),
+            ],
+            scrollable(container(list).padding(iced::Padding {
+                right: 12.0,
+                ..iced::Padding::ZERO
+            }))
+            .height(260.0),
+        ]
+        .spacing(8);
+
+        card(column![details, typing, custom].spacing(16))
+    }
+
+    // ---------------- Safety & Settings tab ----------------
+
+    fn view_safety_tab(&self) -> El<'_> {
+        let mut modes = Column::new().spacing(8);
+        for mode in GameModeBehavior::ALL {
+            let active = self.config.game_mode == mode;
+            let accent = match mode {
+                GameModeBehavior::Normal => EMERALD,
+                GameModeBehavior::GamingSafe => AMBER,
+                GameModeBehavior::FullPause => CORAL,
+            };
+            modes = modes.push(
+                button(
+                    column![
+                        row![
+                            txt(mode.label(), 14.5, if active { CREAM } else { TEXT_BODY })
+                                .font(BOLD),
+                            horizontal_space(),
+                        ]
+                        .push_maybe(active.then(|| badge("Selected", accent))),
+                        txt(game_mode_description(mode), 12.5, TEXT_MUTED),
+                    ]
+                    .spacing(4),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(tile_button(active, accent))
+                .on_press(Message::SetGameMode(mode)),
+            );
+        }
+
+        let foreground = self
+            .runtime
+            .foreground_exe
+            .read()
+            .map(|exe| exe.clone())
+            .unwrap_or_default();
+        let game_detected = self.runtime.auto_game_detected.load(Ordering::Relaxed);
+        let fg_row = row![
+            txt("Foreground Process:", 13.0, TEXT_MUTED),
+            txt(
+                if foreground.is_empty() {
+                    "(unknown)".to_string()
+                } else {
+                    foreground
+                },
+                13.0,
+                CREAM
+            )
+            .font(SEMIBOLD),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push_maybe(game_detected.then(|| badge("Game Detected", CORAL)));
+
+        let mut watched = Column::new().spacing(6);
+        for exe in &self.config.watched_game_exes {
+            watched = watched.push(
+                container(
+                    row![
+                        txt(exe, 13.0, TEXT_BODY).width(Length::Fill),
+                        button(txt("Remove", 12.0, CORAL))
+                            .padding([4, 10])
+                            .style(danger_button)
+                            .on_press(Message::RemoveGameExe(exe.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .style(|_| surface(CARD_ELEVATED, SUBTLE_LINE, 8.0)),
+            );
+        }
+
+        let left = card(
+            column![
+                section_heading(
+                    "Gaming & Anti-Cheat Protection",
+                    "Choose how Bindr behaves while you play."
+                ),
+                modes,
+                styled_toggler(
+                    self.config.auto_detect_games,
+                    "Auto-switch to Gaming Safe when a watched game is focused",
+                    Message::AutoDetectGamesToggled
+                ),
+                fg_row,
+                txt("WATCHED GAMES", 11.0, LAVENDER).font(SEMIBOLD),
+                row![
+                    text_input("game.exe", &self.new_game_exe)
+                        .on_input(Message::NewGameExeChanged)
+                        .on_submit(Message::AddGameExe)
+                        .padding([7, 10])
+                        .width(Length::Fill),
+                    button(txt("Add Game .exe", 13.0, CREAM).font(SEMIBOLD))
+                        .padding([8, 14])
+                        .style(primary_button)
+                        .on_press(Message::AddGameExe),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                scrollable(container(watched).padding(iced::Padding {
+                    right: 12.0,
+                    ..iced::Padding::ZERO
+                }))
+                .height(190.0),
+            ]
+            .spacing(12),
+        );
+
+        let panic_active = self.runtime.panic_triggered.load(Ordering::Relaxed);
+        let panic_card = container(
+            column![
+                txt("EMERGENCY PANIC KILL-SWITCH", 11.0, CORAL).font(SEMIBOLD),
+                row![
+                    txt("Press", 13.5, TEXT_BODY),
+                    badge("Left Ctrl + Left Alt + Backspace", CORAL),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                txt(
+                    "Instantly pauses every remap and releases held keys, from any app, even if the window is hidden.",
+                    12.5,
+                    TEXT_MUTED
+                ),
+            ]
+            .spacing(8)
+            .push_maybe(panic_active.then(|| {
+                button(txt("Clear Panic & Resume", 13.5, CREAM).font(SEMIBOLD))
+                    .padding([8, 14])
+                    .style(danger_solid_button)
+                    .on_press(Message::ClearPanic)
+            })),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(|_| surface(mix_color(CARD_BG, CORAL, 0.06), with_alpha(CORAL, 0.45), 12.0));
+
+        let privileges = card(
+            column![
+                row![
+                    txt("WINDOWS PRIVILEGES", 11.0, LAVENDER).font(SEMIBOLD),
+                    horizontal_space(),
+                    if self.is_admin {
+                        badge("Administrator", GOLD)
+                    } else {
+                        badge("Standard User", EMERALD)
+                    },
+                ]
+                .align_y(Alignment::Center),
+                txt(
+                    if self.is_admin {
+                        "Running elevated: remaps also reach apps that run as Administrator (Task Manager, some games and launchers)."
+                    } else {
+                        "Windows blocks remaps inside apps running as Administrator unless Bindr is elevated too."
+                    },
+                    12.5,
+                    TEXT_MUTED
+                ),
+            ]
+            .spacing(8)
+            .push_maybe((!self.is_admin).then(|| {
+                button(txt("Restart Bindr as Administrator", 13.5, CREAM).font(SEMIBOLD))
+                    .padding([8, 14])
+                    .style(primary_button)
+                    .on_press(Message::RelaunchAsAdmin)
+            })),
+        );
+
+        let tray_card = card(
+            column![
+                txt("SYSTEM TRAY", 11.0, LAVENDER).font(SEMIBOLD),
+                styled_toggler(
+                    self.config.minimize_to_tray,
+                    "Minimize to System Tray",
+                    Message::MinimizeToTrayToggled
+                ),
+                txt(
+                    "Minimizing hides Bindr to the notification area; the engine keeps running.",
+                    12.5,
+                    TEXT_MUTED
+                ),
+                button(txt("Minimize to Tray Now", 13.5, TEXT_BODY))
+                    .padding([8, 14])
+                    .style(secondary_button)
+                    .on_press(Message::MinimizeToTray),
+            ]
+            .spacing(8),
+        );
+
+        let storage = card(
+            column![
+                txt("PERSISTENT SETTINGS STORAGE", 11.0, LAVENDER).font(SEMIBOLD),
+                path_row("Options", "%APPDATA%\\Bindr\\options.txt"),
+                path_row("Full config", "%APPDATA%\\Bindr\\bindr_config.json"),
+                txt(
+                    "Every change saves instantly to both files.",
+                    12.0,
+                    TEXT_MUTED
+                ),
+            ]
+            .spacing(8),
+        );
+
+        row![
+            container(left).width(Length::FillPortion(1)),
+            column![panic_card, privileges, tray_card, storage]
+                .spacing(14)
+                .width(Length::FillPortion(1)),
+        ]
+        .spacing(14)
+        .into()
     }
 }
 
-/// Keys that produce normal typing input and must never be adopted as an Fn trigger.
-fn is_regular_typing_key(vk: u16) -> bool {
-    matches!(
-        vk,
-        0x08 | 0x09
-            | 0x0D
-            | 0x1B
-            | 0x20
-            | VK_CAPITAL
-            | 0x30..=0x39
-            | 0x41..=0x5A
-            | 0x60..=0x6F
-            | 0xBA..=0xC0
-            | 0xDB..=0xDF
+// ---------------------------------------------------------------------------
+// Small widget helpers
+// ---------------------------------------------------------------------------
+
+/// Text with complex-script shaping, so Bengali, Arabic, Devanagari and kana render correctly.
+fn txt<'a>(content: impl text::IntoFragment<'a>, size: f32, color: Color) -> Text<'a> {
+    text(content)
+        .size(size)
+        .color(color)
+        .shaping(Shaping::Advanced)
+}
+
+fn section_label<'a>(label: &'a str) -> Text<'a> {
+    txt(label, 11.0, with_alpha(TEXT_MUTED, 0.8)).font(SEMIBOLD)
+}
+
+fn section_heading<'a>(title: &'a str, subtitle: &'a str) -> El<'a> {
+    column![
+        txt(title, 16.0, CREAM).font(BOLD),
+        txt(subtitle, 12.5, TEXT_MUTED)
+    ]
+    .spacing(3)
+    .into()
+}
+
+fn step_header<'a>(step: &'a str, title: &'a str, subtitle: &'a str) -> El<'a> {
+    column![
+        txt(step, 12.0, LAVENDER).font(SEMIBOLD),
+        txt(title, 30.0, CREAM).font(BOLD),
+        txt(subtitle, 14.0, TEXT_MUTED),
+    ]
+    .spacing(6)
+    .into()
+}
+
+fn labeled<'a>(label: &'a str, control: El<'a>) -> El<'a> {
+    row![txt(label, 12.5, TEXT_MUTED).font(SEMIBOLD), control]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn path_row<'a>(label: &'a str, path: &'a str) -> El<'a> {
+    row![
+        txt(label, 12.5, TEXT_MUTED).width(90.0),
+        container(txt(path, 12.5, LILAC).font(Font::MONOSPACE))
+            .padding([5, 10])
+            .width(Length::Fill)
+            .style(|_| surface(INPUT_BG, SUBTLE_LINE, 6.0)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn badge<'a>(label: impl text::IntoFragment<'a>, accent: Color) -> El<'a> {
+    container(txt(label, 11.5, accent).font(SEMIBOLD))
+        .padding([3, 9])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(with_alpha(accent, 0.14))),
+            border: Border {
+                color: with_alpha(accent, 0.55),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn pill<'a>(
+    label: impl text::IntoFragment<'a>,
+    active: bool,
+    accent: Color,
+    message: Message,
+) -> El<'a> {
+    button(txt(label, 12.5, if active { CREAM } else { TEXT_BODY }).font(SEMIBOLD))
+        .padding([6, 12])
+        .style(pill_button(active, accent))
+        .on_press(message)
+        .into()
+}
+
+fn record_button<'a>(label: String, recording: bool, target: HotkeyTarget) -> El<'a> {
+    let style: ButtonStyle = if recording {
+        gold_button
+    } else {
+        secondary_button
+    };
+    button(
+        txt(label, 13.0, if recording { PANEL_BG } else { TEXT_BODY }).font(SEMIBOLD),
+    )
+    .padding([8, 14])
+    .style(style)
+    .on_press(Message::RecordHotkey(target))
+    .into()
+}
+
+fn styled_toggler<'a>(
+    is_on: bool,
+    label: impl text::IntoFragment<'a>,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> El<'a> {
+    toggler(is_on)
+        .label(label)
+        .on_toggle(on_toggle)
+        .size(20.0)
+        .spacing(10)
+        .text_size(13.5)
+        .text_shaping(Shaping::Advanced)
+        .style(toggler_style)
+        .into()
+}
+
+fn card<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    container(content)
+        .padding(16)
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
+}
+
+fn sub_panel(content: El<'_>) -> El<'_> {
+    container(content)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(|_| surface(SECTION_BG, SUBTLE_LINE, 10.0))
+        .into()
+}
+
+fn banner<'a>(content: impl Into<El<'a>>, accent: Color) -> El<'a> {
+    container(content)
+        .padding(14)
+        .width(Length::Fill)
+        .style(move |_| surface(mix_color(CARD_BG, accent, 0.10), with_alpha(accent, 0.55), 12.0))
+        .into()
+}
+
+fn hero_card<'a>(content: impl Into<El<'a>>, width: f32) -> Container<'a, Message> {
+    container(content)
+        .padding([32, 40])
+        .width(width)
+        .style(|_| container::Style {
+            shadow: Shadow {
+                color: with_alpha(ROYAL, 0.35),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: 40.0,
+            },
+            ..surface(CARD_BG, with_alpha(AMETHYST, 0.45), 20.0)
+        })
+}
+
+/// Centers an onboarding card over the deep obsidian-violet backdrop.
+fn backdrop<'a>(card: Container<'a, Message>) -> El<'a> {
+    center(card)
+        .padding(20)
+        .style(|_| surface(PANEL_BG, PANEL_BG, 0.0))
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+type ButtonStyle = fn(&Theme, button::Status) -> button::Style;
+
+fn surface(background: Color, border: Color, radius: f32) -> container::Style {
+    container::Style {
+        text_color: Some(TEXT_BODY),
+        background: Some(Background::Color(background)),
+        border: Border {
+            color: border,
+            width: if radius > 0.0 { 1.0 } else { 0.0 },
+            radius: radius.into(),
+        },
+        shadow: Shadow::default(),
+    }
+}
+
+fn card_style(_: &Theme) -> container::Style {
+    surface(CARD_BG, SUBTLE_LINE, 12.0)
+}
+
+fn button_look(
+    status: button::Status,
+    base: Color,
+    hover: Color,
+    text_color: Color,
+    border: Color,
+    radius: f32,
+) -> button::Style {
+    let background = match status {
+        button::Status::Active => base,
+        button::Status::Hovered => hover,
+        button::Status::Pressed => mix_color(hover, Color::BLACK, 0.18),
+        button::Status::Disabled => with_alpha(base, base.a * 0.4),
+    };
+    let disabled = status == button::Status::Disabled;
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: if disabled {
+            with_alpha(text_color, 0.45)
+        } else {
+            text_color
+        },
+        border: Border {
+            color: if disabled {
+                with_alpha(border, 0.3)
+            } else {
+                border
+            },
+            width: 1.0,
+            radius: radius.into(),
+        },
+        shadow: Shadow::default(),
+    }
+}
+
+fn primary_button(_: &Theme, status: button::Status) -> button::Style {
+    let mut style = button_look(
+        status,
+        ROYAL,
+        AMETHYST,
+        CREAM,
+        with_alpha(LAVENDER, 0.6),
+        10.0,
+    );
+    if matches!(status, button::Status::Active | button::Status::Hovered) {
+        style.shadow = Shadow {
+            color: with_alpha(ROYAL, 0.35),
+            offset: Vector::new(0.0, 3.0),
+            blur_radius: 12.0,
+        };
+    }
+    style
+}
+
+fn secondary_button(_: &Theme, status: button::Status) -> button::Style {
+    button_look(
+        status,
+        MOD_FILL,
+        CARD_ELEVATED,
+        TEXT_BODY,
+        if status == button::Status::Hovered {
+            with_alpha(LAVENDER, 0.6)
+        } else {
+            SUBTLE_LINE
+        },
+        10.0,
     )
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+fn danger_button(_: &Theme, status: button::Status) -> button::Style {
+    button_look(
+        status,
+        with_alpha(CORAL, 0.12),
+        with_alpha(CORAL, 0.26),
+        CORAL,
+        with_alpha(CORAL, 0.6),
+        10.0,
+    )
 }
 
-fn section_frame() -> egui::Frame {
-    egui::Frame::none()
-        .fill(SECTION_BG)
-        .stroke(Stroke::new(1.0_f32, SUBTLE_LINE))
-        .rounding(10.0)
-        .inner_margin(egui::Margin::same(12.0))
+fn danger_solid_button(_: &Theme, status: button::Status) -> button::Style {
+    button_look(
+        status,
+        mix_color(CORAL, Color::BLACK, 0.15),
+        CORAL,
+        CREAM,
+        CORAL,
+        10.0,
+    )
 }
 
-/// Small rounded label pill, centered by the surrounding layout.
-fn draw_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), color);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + Vec2::new(22.0, 8.0), Sense::hover());
-    ui.painter().rect(
-        rect,
-        Rounding::same(rect.height() * 0.5),
-        Color32::from_rgba_unmultiplied(0x8B, 0x5C, 0xF6, 40),
-        Stroke::new(1.0_f32, AMETHYST),
-    );
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, color);
+fn gold_button(_: &Theme, status: button::Status) -> button::Style {
+    button_look(status, GOLD, AMBER, PANEL_BG, AMBER, 10.0)
 }
 
-/// Selectable UI-design card used in the setup modal. Returns `true` when clicked.
-fn design_card(ui: &mut egui::Ui, title: &str, desc: &str, selected: bool) -> bool {
-    let (fill, stroke, dot) = if selected {
-        (
-            Color32::from_rgba_unmultiplied(0x7C, 0x3A, 0xED, 60),
-            Stroke::new(2.0_f32, AMETHYST),
-            LAVENDER,
-        )
-    } else {
-        (SECTION_BG, Stroke::new(1.0_f32, KEY_BORDER), TEXT_MUTED)
-    };
-    egui::Frame::none()
-        .fill(fill)
-        .stroke(stroke)
-        .rounding(10.0)
-        .inner_margin(egui::Margin::same(10.0))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").color(dot));
-                ui.label(egui::RichText::new(title).strong().color(CREAM));
-            });
-            ui.label(egui::RichText::new(desc).small().color(TEXT_MUTED));
-        })
-        .response
-        .interact(Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-}
-
-fn render_action_draft_editor(
-    ui: &mut egui::Ui,
-    draft: &mut ActionDraft,
-    layout: KeyboardLayoutKind,
-) {
-    ui.horizontal(|ui| {
-        ui.label("Action Type:");
-        let kind_label = match draft.kind {
-            ActionKindChoice::DefaultUnmapped => "Unmodified / Default",
-            ActionKindChoice::RemapKey => "Remap to Key",
-            ActionKindChoice::Media => "Spotify / Media Control",
-            ActionKindChoice::Chord => "Shortcut Chord",
-            ActionKindChoice::UnicodeText => "Type Unicode Text",
-            ActionKindChoice::ToggleLanguageSwap => "Toggle Language Swap",
-            ActionKindChoice::CycleLanguage => "Cycle Language",
-            ActionKindChoice::Disabled => "Disable Key",
+fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (base, border) = if active {
+            (with_alpha(AMETHYST, 0.22), with_alpha(AMETHYST, 0.65))
+        } else {
+            (Color::TRANSPARENT, Color::TRANSPARENT)
         };
-        egui::ComboBox::from_id_salt("action_kind_combo")
-            .selected_text(kind_label)
-            .show_ui(ui, |ui| {
-                for (k, lbl) in [
-                    (ActionKindChoice::DefaultUnmapped, "Unmodified / Default"),
-                    (ActionKindChoice::RemapKey, "Remap to Key"),
-                    (ActionKindChoice::Media, "Spotify / Media Control"),
-                    (ActionKindChoice::Chord, "Shortcut Chord"),
-                    (ActionKindChoice::UnicodeText, "Type Unicode Text"),
-                    (ActionKindChoice::ToggleLanguageSwap, "Toggle Language Swap"),
-                    (ActionKindChoice::CycleLanguage, "Cycle Language"),
-                    (ActionKindChoice::Disabled, "Disable Key"),
-                ] {
-                    ui.selectable_value(&mut draft.kind, k, lbl);
-                }
-            });
-    });
-
-    match draft.kind {
-        ActionKindChoice::RemapKey => {
-            ui.horizontal(|ui| {
-                ui.label("Output Key:");
-                egui::ComboBox::from_id_salt("target_vk_combo")
-                    .selected_text(vk_friendly_name(draft.target_vk, layout))
-                    .show_ui(ui, |ui| {
-                        for (vk, lbl) in selectable_vks() {
-                            ui.selectable_value(&mut draft.target_vk, vk, lbl);
-                        }
-                    });
-            });
-        }
-        ActionKindChoice::Media => {
-            ui.horizontal(|ui| {
-                ui.label("Media Action:");
-                egui::ComboBox::from_id_salt("target_media_combo")
-                    .selected_text(draft.media.label())
-                    .show_ui(ui, |ui| {
-                        for m in MediaAction::ALL {
-                            ui.selectable_value(&mut draft.media, m, m.label());
-                        }
-                    });
-            });
-        }
-        ActionKindChoice::Chord => {
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut draft.chord_ctrl, "Ctrl");
-                ui.checkbox(&mut draft.chord_alt, "Alt");
-                ui.checkbox(&mut draft.chord_shift, "Shift");
-                ui.checkbox(&mut draft.chord_win, "Win");
-                egui::ComboBox::from_id_salt("chord_vk_combo")
-                    .selected_text(vk_friendly_name(draft.chord_vk, layout))
-                    .show_ui(ui, |ui| {
-                        for (vk, lbl) in selectable_vks() {
-                            ui.selectable_value(&mut draft.chord_vk, vk, lbl);
-                        }
-                    });
-            });
-        }
-        ActionKindChoice::UnicodeText => {
-            ui.horizontal(|ui| {
-                ui.label("Text:");
-                ui.text_edit_singleline(&mut draft.text);
-            });
-        }
-        ActionKindChoice::DefaultUnmapped
-        | ActionKindChoice::ToggleLanguageSwap
-        | ActionKindChoice::CycleLanguage
-        | ActionKindChoice::Disabled => {}
-    }
-}
-
-fn is_pointer_over_key(
-    cap: &KeyCapDef,
-    origin: Pos2,
-    unit_px: f32,
-    gap: f32,
-    pos: Option<Pos2>,
-) -> bool {
-    let Some(p) = pos else {
-        return false;
-    };
-    if cap.is_iso_enter {
-        let top = Rect::from_min_max(
-            Pos2::new(origin.x + cap.x * unit_px + gap * 0.5, origin.y + cap.y * unit_px + gap * 0.5),
-            Pos2::new(
-                origin.x + (cap.x + cap.w) * unit_px - gap * 0.5,
-                origin.y + (cap.y + 1.0) * unit_px - gap * 0.5,
-            ),
-        );
-        let bottom = Rect::from_min_max(
-            Pos2::new(
-                origin.x + (cap.x + 0.25) * unit_px + gap * 0.5,
-                origin.y + (cap.y + 1.0) * unit_px - gap,
-            ),
-            Pos2::new(
-                origin.x + (cap.x + cap.w) * unit_px - gap * 0.5,
-                origin.y + (cap.y + cap.h) * unit_px - gap * 0.5,
-            ),
-        );
-        top.contains(p) || bottom.contains(p)
-    } else {
-        let rect = Rect::from_min_max(
-            Pos2::new(origin.x + cap.x * unit_px + gap * 0.5, origin.y + cap.y * unit_px + gap * 0.5),
-            Pos2::new(
-                origin.x + (cap.x + cap.w) * unit_px - gap * 0.5,
-                origin.y + (cap.y + cap.h) * unit_px - gap * 0.5,
-            ),
-        );
-        rect.contains(p)
-    }
-}
-
-struct KeycapDrawStyle<'a> {
-    origin: Pos2,
-    unit_px: f32,
-    gap: f32,
-    is_rich: bool,
-    selected: bool,
-    hovered: bool,
-    physically_held: bool,
-    badge: Option<&'a str>,
-    badge_color: Color32,
-    tint: Option<Color32>,
-}
-
-fn draw_single_keycap(painter: &egui::Painter, cap: &KeyCapDef, style: KeycapDrawStyle<'_>) {
-    let KeycapDrawStyle {
-        origin,
-        unit_px,
-        gap,
-        is_rich,
-        selected,
-        hovered,
-        physically_held,
-        badge,
-        badge_color,
-        tint,
-    } = style;
-    let is_mod = matches!(
-        cap.vk,
-        VK_LCONTROL
-            | VK_RCONTROL
-            | VK_LSHIFT
-            | VK_RSHIFT
-            | VK_LMENU
-            | VK_RMENU
-            | VK_LWIN
-            | VK_RWIN
-            | VK_CAPITAL
-            | 0x08
-            | 0x09
-            | 0x0D
-            | 0x1B
-            | 0x5D
-    );
-
-    let base_fill = if physically_held {
-        ROYAL
-    } else if let Some(t) = tint {
-        if is_rich {
-            lerp_color(KEYCAP_FILL, t, 0.22)
+        let hover = if active {
+            with_alpha(AMETHYST, 0.3)
         } else {
-            MOD_FILL
-        }
-    } else if is_mod {
-        MOD_FILL
-    } else {
-        KEYCAP_FILL
-    };
-
-    let border_stroke = if selected {
-        Stroke::new(2.0_f32, LAVENDER)
-    } else if physically_held {
-        Stroke::new(1.8_f32, LILAC)
-    } else if hovered {
-        Stroke::new(1.4_f32, KEY_HOVER)
-    } else if let Some(t) = tint {
-        Stroke::new(1.2_f32, t)
-    } else {
-        Stroke::new(1.0_f32, KEY_BORDER)
-    };
-
-    let label_rect = if cap.is_iso_enter {
-        let top = Rect::from_min_max(
-            Pos2::new(origin.x + cap.x * unit_px + gap * 0.5, origin.y + cap.y * unit_px + gap * 0.5),
-            Pos2::new(
-                origin.x + (cap.x + cap.w) * unit_px - gap * 0.5,
-                origin.y + (cap.y + 1.0) * unit_px - gap * 0.5,
-            ),
-        );
-        let bottom = Rect::from_min_max(
-            Pos2::new(
-                origin.x + (cap.x + 0.25) * unit_px + gap * 0.5,
-                origin.y + (cap.y + 1.0) * unit_px - gap,
-            ),
-            Pos2::new(
-                origin.x + (cap.x + cap.w) * unit_px - gap * 0.5,
-                origin.y + (cap.y + cap.h) * unit_px - gap * 0.5,
-            ),
-        );
-        let r = Rounding::same(if is_rich { 5.0 } else { 2.0 });
-        painter.rect(top, r, base_fill, border_stroke);
-        painter.rect(bottom, r, base_fill, border_stroke);
-        // Cover interior seam between top and bottom halves
-        let seam = Rect::from_min_max(
-            Pos2::new(bottom.min.x + 1.5, top.max.y - 2.5),
-            Pos2::new(bottom.max.x - 1.5, bottom.min.y + 3.0),
-        );
-        painter.rect_filled(seam, Rounding::ZERO, base_fill);
-        bottom
-    } else {
-        let outer = Rect::from_min_max(
-            Pos2::new(origin.x + cap.x * unit_px + gap * 0.5, origin.y + cap.y * unit_px + gap * 0.5),
-            Pos2::new(
-                origin.x + (cap.x + cap.w) * unit_px - gap * 0.5,
-                origin.y + (cap.y + cap.h) * unit_px - gap * 0.5,
-            ),
-        );
-
-        if is_rich {
-            // Outer keycap skirt + raised mechanical inner top face
-            painter.rect(outer, Rounding::same(6.0), SKIRT, border_stroke);
-            let inner = outer.shrink2(Vec2::new(3.0, 2.5)).translate(Vec2::new(0.0, -1.5));
-            let top_edge = if physically_held { LILAC } else { KEY_TOP_EDGE };
-            painter.rect(
-                inner,
-                Rounding::same(4.0),
-                base_fill,
-                Stroke::new(0.8_f32, top_edge),
-            );
-            inner
-        } else {
-            painter.rect(
-                outer,
-                Rounding::same(2.0),
-                base_fill,
-                border_stroke,
-            );
-            outer
-        }
-    };
-
-    let text_color = if physically_held {
-        Color32::WHITE
-    } else {
-        CREAM
-    };
-    let font_main = FontId::proportional((unit_px * 0.27).clamp(9.0, 13.5));
-    let font_small = FontId::proportional((unit_px * 0.21).clamp(7.5, 10.5));
-
-    if let Some(badge_txt) = badge {
-        // Dual legend: native label at top-left, active remap / Fn / language character larger
-        painter.text(
-            Pos2::new(label_rect.min.x + 4.0, label_rect.min.y + 3.0),
-            egui::Align2::LEFT_TOP,
-            &cap.primary_label,
-            font_small.clone(),
-            TEXT_MUTED,
-        );
-        let badge_font = if badge_txt.chars().count() <= 2 {
-            FontId::proportional((unit_px * 0.34).clamp(10.0, 16.0))
-        } else {
-            font_small
+            with_alpha(AMETHYST, 0.10)
         };
-        painter.text(
-            Pos2::new(label_rect.center().x, label_rect.max.y - 4.0),
-            egui::Align2::CENTER_BOTTOM,
-            badge_txt,
-            badge_font,
-            badge_color,
-        );
-    } else if let Some(shift_lbl) = &cap.shift_label {
-        painter.text(
-            Pos2::new(label_rect.min.x + 4.0, label_rect.min.y + 3.0),
-            egui::Align2::LEFT_TOP,
-            shift_lbl,
-            font_small,
-            TEXT_MUTED,
-        );
-        painter.text(
-            Pos2::new(label_rect.min.x + 4.0, label_rect.max.y - 3.0),
-            egui::Align2::LEFT_BOTTOM,
-            &cap.primary_label,
-            font_main,
-            text_color,
-        );
-    } else {
-        painter.text(
-            label_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            &cap.primary_label,
-            font_main,
-            text_color,
-        );
+        button_look(status, base, hover, TEXT_BODY, border, 10.0)
     }
 }
 
-fn apply_ui_visuals(ctx: &egui::Context, mode: UiMode) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PANEL_BG;
-    visuals.window_fill = WINDOW_BG;
-    visuals.window_stroke = Stroke::new(1.0_f32, CASE_BORDER);
-    visuals.faint_bg_color = Color32::from_rgb(0x1E, 0x17, 0x31);
-    visuals.extreme_bg_color = INPUT_BG;
-    visuals.hyperlink_color = LAVENDER;
-    visuals.selection.bg_fill = ROYAL;
-    visuals.selection.stroke = Stroke::new(1.0_f32, LILAC);
-
-    let radius = match mode {
-        UiMode::Minimalistic => 2.0,
-        UiMode::RichNative => 6.0,
-    };
-    let w = &mut visuals.widgets;
-    w.noninteractive.bg_fill = WINDOW_BG;
-    w.noninteractive.weak_bg_fill = WINDOW_BG;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, SUBTLE_LINE);
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_BODY);
-    w.inactive.bg_fill = MOD_FILL;
-    w.inactive.weak_bg_fill = Color32::from_rgb(0x2A, 0x20, 0x45);
-    w.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_BODY);
-    w.hovered.bg_fill = Color32::from_rgb(0x3A, 0x2C, 0x60);
-    w.hovered.weak_bg_fill = Color32::from_rgb(0x3A, 0x2C, 0x60);
-    w.hovered.bg_stroke = Stroke::new(1.0_f32, AMETHYST);
-    w.hovered.fg_stroke = Stroke::new(1.5_f32, CREAM);
-    w.active.bg_fill = ROYAL;
-    w.active.weak_bg_fill = ROYAL;
-    w.active.bg_stroke = Stroke::new(1.0_f32, LILAC);
-    w.active.fg_stroke = Stroke::new(2.0_f32, CREAM);
-    w.open.weak_bg_fill = Color32::from_rgb(0x2E, 0x23, 0x4D);
-    for wv in [
-        &mut w.noninteractive,
-        &mut w.inactive,
-        &mut w.hovered,
-        &mut w.active,
-        &mut w.open,
-    ] {
-        wv.rounding = Rounding::same(radius);
+fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        if active {
+            button_look(status, ROYAL, AMETHYST, CREAM, with_alpha(LAVENDER, 0.5), 8.0)
+        } else {
+            button_look(
+                status,
+                Color::TRANSPARENT,
+                with_alpha(AMETHYST, 0.14),
+                TEXT_MUTED,
+                Color::TRANSPARENT,
+                8.0,
+            )
+        }
     }
-    ctx.set_visuals(visuals);
+}
+
+fn pill_button(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        if active {
+            button_look(
+                status,
+                with_alpha(accent, 0.28),
+                with_alpha(accent, 0.38),
+                CREAM,
+                accent,
+                999.0,
+            )
+        } else {
+            button_look(
+                status,
+                MOD_FILL,
+                mix_color(MOD_FILL, accent, 0.18),
+                TEXT_BODY,
+                SUBTLE_LINE,
+                999.0,
+            )
+        }
+    }
+}
+
+fn tile_button(selected: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let mut style = if selected {
+            button_look(
+                status,
+                mix_color(CARD_ELEVATED, accent, 0.30),
+                mix_color(CARD_ELEVATED, accent, 0.40),
+                CREAM,
+                accent,
+                10.0,
+            )
+        } else {
+            button_look(
+                status,
+                MOD_FILL,
+                mix_color(MOD_FILL, accent, 0.14),
+                TEXT_BODY,
+                if status == button::Status::Hovered {
+                    with_alpha(accent, 0.7)
+                } else {
+                    SUBTLE_LINE
+                },
+                10.0,
+            )
+        };
+        if selected {
+            style.border.width = 1.5;
+            style.shadow = Shadow {
+                color: with_alpha(accent, 0.3),
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 10.0,
+            };
+        }
+        style
+    }
+}
+
+fn toggler_style(_: &Theme, status: toggler::Status) -> toggler::Style {
+    let (on, hovered, disabled) = match status {
+        toggler::Status::Active { is_toggled } => (is_toggled, false, false),
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true, false),
+        toggler::Status::Disabled => (false, false, true),
+    };
+    let background = match (on, hovered) {
+        (true, false) => ROYAL,
+        (true, true) => AMETHYST,
+        (false, false) => MOD_FILL,
+        (false, true) => mix_color(MOD_FILL, AMETHYST, 0.25),
+    };
+    toggler::Style {
+        background: if disabled {
+            with_alpha(MOD_FILL, 0.5)
+        } else {
+            background
+        },
+        background_border_width: 1.0,
+        background_border_color: if on { LAVENDER } else { SUBTLE_LINE },
+        foreground: if on { CREAM } else { TEXT_MUTED },
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fn_check_rejects_regular_typing_keys() {
+        for vk in [
+            VK_A, VK_Z, VK_1, VK_0, VK_SPACE, VK_CAPITAL, VK_RETURN, VK_TAB, VK_BACK, VK_ESCAPE,
+            VK_LSHIFT, VK_RMENU, VK_OEM_1, VK_OEM_7, VK_OEM_102, VK_LEFT, VK_NUMPAD5,
+        ] {
+            assert!(is_regular_typing_key(vk), "0x{vk:02X} should be rejected");
+        }
+        for vk in [VK_HARDWARE_FN, 0x87 /* F24 */, 0xAD /* mute */, 0xE8] {
+            assert!(!is_regular_typing_key(vk), "0x{vk:02X} should be accepted");
+        }
+    }
+
+    #[test]
+    fn palette_tiles_cover_every_category() {
+        let app = BindrApp::new(
+            BindrConfig::default(),
+            HookRuntimeState::new(BindrConfig::default()),
+        );
+        let count = |category| app.palette_tiles(category).len();
+        assert_eq!(count(PaletteCategory::Media), 9);
+        assert_eq!(count(PaletteCategory::Navigation), 13);
+        assert_eq!(count(PaletteCategory::FunctionKeys), 13);
+        assert_eq!(count(PaletteCategory::Modifiers), 15);
+        assert_eq!(count(PaletteCategory::Alphas), 26 + 10 + 12);
+        assert_eq!(count(PaletteCategory::Chords), 9);
+    }
+
+    #[test]
+    fn trigger_names_are_friendly() {
+        assert_eq!(trigger_name(VK_CAPITAL), "CapsLock");
+        assert_eq!(trigger_name(VK_RMENU), "Right Alt");
+        assert_eq!(trigger_name(VK_HARDWARE_FN), "Fn");
+    }
 }

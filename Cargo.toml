@@ -1,12 +1,11 @@
 [package]
 name = "bindr"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 description = "Bindr - High-performance Rust keyboard remapper, 60% Virtual Fn layer, and zero-install language swap"
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
+iced = { version = "0.13", features = ["canvas", "image", "tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

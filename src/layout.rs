@@ -864,11 +864,11 @@ pub fn build_keyboard_layout_with_fn(
 
     let fn_slot_x = 10.0 + mod_w;
     if has_hardware_fn {
-        // CapsLock and the bottom-row Fn key must never share a code.
-        let effective_fn_vk = if fn_vk != 0 && fn_vk != VK_CAPITAL {
-            fn_vk
-        } else {
-            VK_HARDWARE_FN
+        // Software Virtual Fn triggers already have their own physical keycaps on the board;
+        // keep the dedicated Fn slot distinct so no VK code appears twice.
+        let effective_fn_vk = match fn_vk {
+            0 | VK_CAPITAL | VK_RMENU | VK_APPS | VK_RCONTROL => VK_HARDWARE_FN,
+            vk => vk,
         };
         keys.push(KeyCapDef {
             vk: effective_fn_vk,
@@ -1047,12 +1047,16 @@ mod tests {
             for (requested, expected) in [
                 (VK_HARDWARE_FN, VK_HARDWARE_FN),
                 (VK_CAPITAL, VK_HARDWARE_FN),
+                (VK_RMENU, VK_HARDWARE_FN),
+                (VK_APPS, VK_HARDWARE_FN),
+                (VK_RCONTROL, VK_HARDWARE_FN),
                 (0, VK_HARDWARE_FN),
                 (VK_RWIN, VK_RWIN),
             ] {
                 let (keys, _, _) = build_keyboard_layout_with_fn(size, layout, true, requested);
                 assert_eq!(fn_vks(&keys), [expected]);
                 assert_eq!(keys.len(), plain.len());
+                assert_eq!(keys.iter().filter(|k| k.vk == expected).count(), 1);
             }
         }
     }

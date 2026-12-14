@@ -1,6 +1,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,8 +18,15 @@ pub enum UiMode {
 impl UiMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Minimalistic => "Minimalistic (Low-Spec)",
-            Self::RichNative => "Rich Native",
+            Self::Minimalistic => "Minimal (Low-Spec)",
+            Self::RichNative => "Regular (Rich Native)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Minimalistic => "Minimal",
+            Self::RichNative => "Regular",
         }
     }
 }
@@ -68,6 +76,12 @@ impl KeyboardSize {
     }
 }
 
+impl fmt::Display for KeyboardSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Logical and physical keyboard layout legend style.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyboardLayoutKind {
@@ -103,6 +117,12 @@ impl KeyboardLayoutKind {
 
     pub fn is_iso(self) -> bool {
         matches!(self, Self::QwertyIso | Self::AzertyIso | Self::QwertzIso)
+    }
+}
+
+impl fmt::Display for KeyboardLayoutKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -183,6 +203,12 @@ impl MediaAction {
             Self::VolumeDown => 0xAE, // VK_VOLUME_DOWN
             Self::VolumeMute => 0xAD, // VK_VOLUME_MUTE
         }
+    }
+}
+
+impl fmt::Display for MediaAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -387,6 +413,12 @@ impl GameModeBehavior {
     }
 }
 
+impl fmt::Display for GameModeBehavior {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Complete persisted configuration for Bindr.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -408,6 +440,13 @@ pub struct BindrConfig {
     pub game_mode: GameModeBehavior,
     pub auto_detect_games: bool,
     pub watched_game_exes: BTreeSet<String>,
+    /// Whether minimizing the window hides it to the system tray.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for BindrConfig {
@@ -451,6 +490,7 @@ impl Default for BindrConfig {
             game_mode: GameModeBehavior::Normal,
             auto_detect_games: true,
             watched_game_exes: watched_games,
+            minimize_to_tray: true,
         }
     }
 }
@@ -504,6 +544,15 @@ fn variant_name<T: Serialize>(value: &T) -> String {
 
 fn parse_variant<T: DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(name.to_string())).ok()
+}
+
+/// Stores `action` for `vk`, dropping the entry when the key would only map to itself.
+fn set_binding(map: &mut BTreeMap<u16, RemapAction>, vk: u16, action: RemapAction) {
+    if action == RemapAction::Key(vk) {
+        map.remove(&vk);
+    } else {
+        map.insert(vk, action);
+    }
 }
 
 /// Accepts a `0x` prefixed hexadecimal or a plain decimal Virtual-Key code.
@@ -561,6 +610,7 @@ impl BindrConfig {
             format!("active_language_id:{}", self.active_language_id),
             format!("game_mode:{}", variant_name(&self.game_mode)),
             format!("auto_detect_games:{}", self.auto_detect_games),
+            format!("minimize_to_tray:{}", self.minimize_to_tray),
         ];
         if let Ok(json) = serde_json::to_string(self) {
             lines.push(format!("config_payload:{json}"));
@@ -609,8 +659,48 @@ impl BindrConfig {
             ),
             "game_mode" => assign(&mut self.game_mode, parse_variant(value)),
             "auto_detect_games" => assign(&mut self.auto_detect_games, value.parse().ok()),
+            "minimize_to_tray" => assign(&mut self.minimize_to_tray, value.parse().ok()),
             _ => false,
         }
+    }
+
+    /// Assigns or clears the action bound to `vk` on the given editing layer.
+    /// `LanguagePreview` edits the base layer.
+    pub fn apply_layer_remap(&mut self, layer: LayerView, vk: u16, action: Option<RemapAction>) {
+        match layer {
+            LayerView::FnCapsLock => match action {
+                Some(action) => {
+                    self.capslock_fn.layer_binds.insert(vk, action);
+                }
+                None => {
+                    self.capslock_fn.layer_binds.remove(&vk);
+                }
+            },
+            LayerView::Base | LayerView::LanguagePreview => match action {
+                Some(action) => set_binding(&mut self.base_remaps, vk, action),
+                None => {
+                    self.base_remaps.remove(&vk);
+                }
+            },
+        }
+    }
+
+    /// Exchanges what two keys do on the given layer, treating an unbound key as
+    /// producing itself. Returns `false` if both arguments name the same key.
+    pub fn swap_layer_keys(&mut self, layer: LayerView, src_vk: u16, dst_vk: u16) -> bool {
+        if src_vk == dst_vk {
+            return false;
+        }
+        let map = match layer {
+            LayerView::FnCapsLock => &mut self.capslock_fn.layer_binds,
+            LayerView::Base | LayerView::LanguagePreview => &mut self.base_remaps,
+        };
+        let effective = |vk: u16| map.get(&vk).cloned().unwrap_or(RemapAction::Key(vk));
+        let src_action = effective(src_vk);
+        let dst_action = effective(dst_vk);
+        set_binding(map, dst_vk, src_action);
+        set_binding(map, src_vk, dst_action);
+        true
     }
 
     /// Loads `options.txt`, then the AppData JSON, then migrates a legacy
@@ -643,6 +733,76 @@ impl BindrConfig {
         let json_written = fs::write(Self::config_path(), json);
         let options_written = fs::write(Self::options_txt_path(), self.to_options_txt());
         json_written.and(options_written).map_err(|e| e.to_string())
+    }
+}
+
+/// Bounded undo/redo history of configuration snapshots.
+#[derive(Debug, Clone)]
+pub struct ConfigHistory {
+    undo_stack: Vec<BindrConfig>,
+    redo_stack: Vec<BindrConfig>,
+    max_depth: usize,
+}
+
+impl Default for ConfigHistory {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl ConfigHistory {
+    pub fn new(max_depth: usize) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            max_depth,
+        }
+    }
+
+    /// Snapshots `current` before it is edited. A snapshot equal to the newest one
+    /// is not stored twice; any redo history is discarded either way.
+    pub fn record_before_change(&mut self, current: &BindrConfig) {
+        self.redo_stack.clear();
+        if self.undo_stack.last() != Some(current) {
+            self.push_undo(current.clone());
+        }
+    }
+
+    /// Returns the configuration to restore, keeping `current` available to redo.
+    pub fn undo(&mut self, current: &BindrConfig) -> Option<BindrConfig> {
+        let previous = self.undo_stack.pop()?;
+        self.redo_stack.push(current.clone());
+        Some(previous)
+    }
+
+    /// Returns the configuration to reapply, keeping `current` available to undo.
+    pub fn redo(&mut self, current: &BindrConfig) -> Option<BindrConfig> {
+        let next = self.redo_stack.pop()?;
+        self.push_undo(current.clone());
+        Some(next)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Pushes onto the undo stack, dropping the oldest entries beyond `max_depth`.
+    fn push_undo(&mut self, config: BindrConfig) {
+        self.undo_stack.push(config);
+        let excess = self.undo_stack.len().saturating_sub(self.max_depth);
+        self.undo_stack.drain(..excess);
     }
 }
 
@@ -789,5 +949,93 @@ mod tests {
         assert!(!chord.matches(false, false, true, false, b'L' as u16));
         assert!(!chord.matches(true, false, true, false, b'K' as u16));
         assert_eq!(chord.display(), "Ctrl + Shift + L");
+    }
+
+    #[test]
+    fn undo_redo_stack_restores_and_reapplies_changes() {
+        let mut history = ConfigHistory::default();
+        let original = BindrConfig::default();
+        let mut cfg = original.clone();
+        assert!(!history.can_undo() && !history.can_redo());
+        assert_eq!(history.undo(&cfg), None);
+        assert_eq!(history.redo(&cfg), None);
+
+        history.record_before_change(&cfg);
+        cfg.apply_layer_remap(LayerView::Base, 0x14, Some(RemapAction::Key(0x1B)));
+        let first = cfg.clone();
+        history.record_before_change(&cfg);
+        cfg.minimize_to_tray = false;
+        let second = cfg.clone();
+        assert_eq!(history.undo_len(), 2);
+
+        cfg = history.undo(&cfg).expect("undo second edit");
+        assert_eq!(cfg, first);
+        cfg = history.undo(&cfg).expect("undo first edit");
+        assert_eq!(cfg, original);
+        assert!(!history.can_undo());
+        assert_eq!(history.redo_len(), 2);
+
+        cfg = history.redo(&cfg).expect("redo first edit");
+        assert_eq!(cfg, first);
+        cfg = history.redo(&cfg).expect("redo second edit");
+        assert_eq!(cfg, second);
+        assert!(!history.can_redo());
+
+        cfg = history.undo(&cfg).expect("undo before branching");
+        history.record_before_change(&cfg);
+        cfg.auto_detect_games = false;
+        assert!(!history.can_redo());
+
+        // Recording an unchanged snapshot again adds no extra step.
+        let depth = history.undo_len();
+        history.record_before_change(&cfg);
+        history.record_before_change(&cfg);
+        assert_eq!(history.undo_len(), depth + 1);
+
+        let mut capped = ConfigHistory::new(2);
+        for vk in [0x41u16, 0x42, 0x43, 0x44] {
+            capped.record_before_change(&cfg);
+            cfg.apply_layer_remap(LayerView::Base, vk, Some(RemapAction::Disabled));
+        }
+        assert_eq!(capped.undo_len(), 2);
+        cfg = capped.undo(&cfg).expect("newest capped step");
+        cfg = capped.undo(&cfg).expect("oldest capped step");
+        assert!(cfg.base_remaps.contains_key(&0x42));
+        assert!(!cfg.base_remaps.contains_key(&0x43));
+        assert!(!capped.can_undo());
+    }
+
+    #[test]
+    fn swap_layer_keys_swaps_and_cleans_identity_mappings() {
+        let (a, b, w, t) = (b'A' as u16, b'B' as u16, b'W' as u16, b'T' as u16);
+        let mut cfg = BindrConfig::default();
+        let original = cfg.clone();
+
+        assert!(!cfg.swap_layer_keys(LayerView::Base, a, a));
+        assert_eq!(cfg, original);
+
+        assert!(cfg.swap_layer_keys(LayerView::Base, a, b));
+        assert_eq!(cfg.base_remaps.get(&a), Some(&RemapAction::Key(b)));
+        assert_eq!(cfg.base_remaps.get(&b), Some(&RemapAction::Key(a)));
+        assert!(cfg.swap_layer_keys(LayerView::LanguagePreview, a, b));
+        assert_eq!(cfg, original);
+
+        // The default Fn preset binds W to Up and leaves T unbound.
+        let up = RemapAction::Key(0x26);
+        assert!(cfg.swap_layer_keys(LayerView::FnCapsLock, w, t));
+        assert_eq!(cfg.capslock_fn.layer_binds.get(&t), Some(&up));
+        assert_eq!(
+            cfg.capslock_fn.layer_binds.get(&w),
+            Some(&RemapAction::Key(t))
+        );
+        assert!(cfg.base_remaps.is_empty());
+        assert!(cfg.swap_layer_keys(LayerView::FnCapsLock, w, t));
+        assert_eq!(cfg, original);
+
+        cfg.apply_layer_remap(LayerView::Base, a, Some(RemapAction::Disabled));
+        cfg.apply_layer_remap(LayerView::Base, a, Some(RemapAction::Key(a)));
+        assert_eq!(cfg, original);
+        cfg.apply_layer_remap(LayerView::FnCapsLock, w, None);
+        assert!(!cfg.capslock_fn.layer_binds.contains_key(&w));
     }
 }

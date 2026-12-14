@@ -108,7 +108,7 @@ impl HookInternalState {
     }
 }
 
-/// Thread-safe shared state between the Win32 low-level keyboard hook and the egui UI.
+/// Thread-safe shared state between the Win32 low-level keyboard hook and the UI.
 pub struct HookRuntimeState {
     pub active_config: RwLock<BindrConfig>,
     pub paused_by_user: AtomicBool,
@@ -127,7 +127,10 @@ pub struct HookRuntimeState {
     pub auto_game_detected: AtomicBool,
     pub fn_test_mode: AtomicBool,
     pub detected_fn_vk: AtomicU16,
-    ui_ctx: Mutex<Option<egui::Context>>,
+    /// Bumped whenever the UI has something new to draw.
+    pub ui_revision: AtomicU64,
+    pub window_hidden_to_tray: AtomicBool,
+    pub tray_restore_requested: AtomicBool,
     internal: Mutex<HookInternalState>,
 }
 
@@ -157,23 +160,19 @@ impl HookRuntimeState {
             auto_game_detected: AtomicBool::new(false),
             fn_test_mode: AtomicBool::new(false),
             detected_fn_vk: AtomicU16::new(0),
-            ui_ctx: Mutex::new(None),
+            ui_revision: AtomicU64::new(1),
+            window_hidden_to_tray: AtomicBool::new(false),
+            tray_restore_requested: AtomicBool::new(false),
             internal: Mutex::new(HookInternalState::default()),
         })
     }
 
-    pub fn set_ui_context(&self, ctx: egui::Context) {
-        if let Ok(mut guard) = self.ui_ctx.lock() {
-            *guard = Some(ctx);
-        }
+    pub fn request_ui_repaint(&self) {
+        self.ui_revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn request_ui_repaint(&self) {
-        if let Ok(guard) = self.ui_ctx.lock() {
-            if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
-            }
-        }
+    pub fn ui_revision(&self) -> u64 {
+        self.ui_revision.load(Ordering::Relaxed)
     }
 
     pub fn sync_config(&self, config: BindrConfig) {
@@ -466,7 +465,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         internal.capslock_used_as_fn = false;
                     }
                 }
-                state.capslock_fn_held.store(true, Ordering::Relaxed);
+                // Key auto-repeat lands here too, so only signal the actual transition.
+                if !state.capslock_fn_held.swap(true, Ordering::Relaxed) {
+                    state.request_ui_repaint();
+                }
                 return 1;
             } else if is_up {
                 let should_tap = if let Ok(mut internal) = state.internal.lock() {
@@ -480,7 +482,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 } else {
                     false
                 };
-                state.capslock_fn_held.store(false, Ordering::Relaxed);
+                if state.capslock_fn_held.swap(false, Ordering::Relaxed) {
+                    state.request_ui_repaint();
+                }
                 if should_tap {
                     execute_action_tap(&cfg.capslock_fn.tap_action, (false, false, false, false));
                     state.total_remaps_fired.fetch_add(1, Ordering::Relaxed);
